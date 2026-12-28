@@ -1,0 +1,634 @@
+use crate::{
+    config::{load_config, ordered_services, substitute_port, strip_win_prefix, EnvConfig, ServiceSpec},
+    registry::{data_dir, is_port_open, now_ms, RegisteredEnv, RegistryStore, ServiceLease},
+};
+use serde_json::{json, Value};
+use std::{
+    fs::{self, OpenOptions},
+    io::{Read, Seek, SeekFrom},
+    net::{SocketAddr, TcpStream},
+    path::{Path, PathBuf},
+    process::{Command, Stdio},
+    time::Duration,
+};
+
+#[cfg(target_os = "windows")]
+use std::os::windows::process::CommandExt;
+
+#[cfg(target_os = "windows")]
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+#[cfg(target_os = "windows")]
+const DETACHED_PROCESS: u32 = 0x0000_0008;
+#[cfg(target_os = "windows")]
+const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+
+pub fn redact(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for line in text.lines() {
+        let lower = line.to_ascii_lowercase();
+        let masked = if [
+            "authorization:",
+            "private-token:",
+            "api_key=",
+            "api-key:",
+            "password=",
+            "passwd=",
+            "access_token=",
+            "secret=",
+            "token=",
+        ]
+        .iter()
+        .any(|k| lower.contains(k))
+            || lower.contains("bearer ")
+            || line.contains("glpat-")
+            || line.contains("ghp_")
+            || line.contains("github_pat_")
+        {
+            redact_line(line)
+        } else {
+            line.to_string()
+        };
+        out.push_str(&masked);
+        out.push('\n');
+    }
+    if !text.ends_with('\n') {
+        out.pop();
+    }
+    out
+}
+
+fn redact_line(line: &str) -> String {
+    // Replace values after common key=/key: patterns while preserving context.
+    let mut s = line.to_string();
+    for prefix in ["Bearer ", "bearer ", "glpat-", "ghp_", "github_pat_"] {
+        if let Some(pos) = s.find(prefix) {
+            let start = pos + prefix.len();
+            let end = s[start..]
+                .find(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | ',' | ';' | ')'))
+                .map(|i| start + i)
+                .unwrap_or(s.len());
+            s.replace_range(start..end, "[redacted]");
+        }
+    }
+    for key in [
+        "password=",
+        "PASSWORD=",
+        "passwd=",
+        "token=",
+        "TOKEN=",
+        "access_token=",
+        "secret=",
+        "SECRET=",
+        "api_key=",
+        "API_KEY=",
+    ] {
+        if let Some(pos) = s.find(key) {
+            let start = pos + key.len();
+            let end = s[start..]
+                .find(|c: char| c.is_whitespace() || matches!(c, '&' | '"' | '\'' | ',' | ';'))
+                .map(|i| start + i)
+                .unwrap_or(s.len());
+            s.replace_range(start..end, "[redacted]");
+        }
+    }
+    for header in ["Authorization:", "authorization:", "PRIVATE-TOKEN:", "private-token:"] {
+        if let Some(pos) = s.find(header) {
+            let start = pos + header.len();
+            s.replace_range(start.., " [redacted]");
+        }
+    }
+    s
+}
+
+pub fn is_pid_alive(pid: u32) -> bool {
+    #[cfg(target_os = "windows")]
+    {
+        let mut cmd = Command::new("tasklist");
+        cmd.args(["/FI", &format!("PID eq {pid}"), "/FO", "CSV", "/NH"])
+            .creation_flags(CREATE_NO_WINDOW)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null());
+        let Ok(out) = cmd.output() else {
+            return false;
+        };
+        let text = String::from_utf8_lossy(&out.stdout);
+        text.contains(&format!("\"{pid}\""))
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        Command::new("kill")
+            .args(["-0", &pid.to_string()])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success())
+    }
+}
+
+pub fn kill_process_tree(pid: u32) -> Result<(), String> {
+    if !is_pid_alive(pid) {
+        return Ok(());
+    }
+    #[cfg(target_os = "windows")]
+    {
+        let out = Command::new("taskkill")
+            .args(["/PID", &pid.to_string(), "/T", "/F"])
+            .creation_flags(CREATE_NO_WINDOW)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .output()
+            .map_err(|e| format!("无法执行 taskkill：{e}"))?;
+        if !out.status.success() && is_pid_alive(pid) {
+            let msg = String::from_utf8_lossy(&out.stderr).trim().to_string();
+            return Err(format!("停止进程 {pid} 失败：{msg}"));
+        }
+        Ok(())
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = Command::new("kill")
+            .args(["-TERM", &pid.to_string()])
+            .status();
+        Ok(())
+    }
+}
+
+/// Lightweight HTTP probe using raw TcpStream (no TLS/external deps needed for localhost).
+fn probe_http_local(url: &str) -> bool {
+    let rest = url
+        .strip_prefix("http://")
+        .or_else(|| url.strip_prefix("https://"));
+    let Some(rest) = rest else {
+        return false;
+    };
+    let (host_port, path) = match rest.find('/') {
+        Some(i) => (&rest[..i], &rest[i..]),
+        None => (rest, "/"),
+    };
+    let (host, port) = match host_port.rsplit_once(':') {
+        Some((h, p)) => (h, p.parse::<u16>().unwrap_or(80)),
+        None => (host_port, 80),
+    };
+    let ip: std::net::IpAddr = match host {
+        "localhost" | "127.0.0.1" => std::net::IpAddr::from([127, 0, 0, 1]),
+        other => match other.parse() {
+            Ok(ip) => ip,
+            Err(_) => return false,
+        },
+    };
+    let addr = SocketAddr::new(ip, port);
+    let Ok(mut stream) = TcpStream::connect_timeout(&addr, Duration::from_millis(300)) else {
+        return false;
+    };
+    let _ = stream.set_read_timeout(Some(Duration::from_millis(400)));
+    let _ = stream.set_write_timeout(Some(Duration::from_millis(400)));
+    use std::io::Write;
+    let req = format!("GET {path} HTTP/1.1\r\nHost: {host_port}\r\nConnection: close\r\n\r\n");
+    if stream.write_all(req.as_bytes()).is_err() {
+        return false;
+    }
+    let mut buf = [0u8; 64];
+    let n = stream.read(&mut buf).unwrap_or(0);
+    if n == 0 {
+        return false;
+    }
+    let line = String::from_utf8_lossy(&buf[..n]);
+    let code = line
+        .split_whitespace()
+        .nth(1)
+        .and_then(|s| s.parse::<u16>().ok())
+        .unwrap_or(0);
+    (200..400).contains(&code)
+}
+
+fn log_file_path(env_id: &str, service_name: &str) -> PathBuf {
+    data_dir().join("logs").join(env_id).join(format!("{service_name}.log"))
+}
+
+pub fn read_log_tail(path: &Path, tail_lines: usize) -> String {
+    let limit = tail_lines.clamp(1, 1000);
+    let Ok(mut file) = fs::File::open(path) else {
+        return String::new();
+    };
+    let size = file.metadata().map(|m| m.len()).unwrap_or(0);
+    let read_from = size.saturating_sub(256 * 1024);
+    if file.seek(SeekFrom::Start(read_from)).is_err() {
+        return String::new();
+    }
+    let mut raw = Vec::new();
+    if file.read_to_end(&mut raw).is_err() {
+        return String::new();
+    }
+    let text = String::from_utf8_lossy(&raw);
+    let lines: Vec<&str> = text.lines().collect();
+    let start = lines.len().saturating_sub(limit);
+    redact(&lines[start..].join("\n"))
+}
+
+fn start_service(
+    store: &mut RegistryStore,
+    env: &RegisteredEnv,
+    workspace_dir: &Path,
+    spec: &ServiceSpec,
+) -> Result<ServiceLease, String> {
+    if let Some(existing) = env.leases.get(&spec.name) {
+        if existing.pid.is_some_and(is_pid_alive) {
+            return Ok(existing.clone());
+        }
+    }
+    let port = store.allocate_port(&env.id, &spec.name, spec.port, spec.auto_port);
+    let cmd_str = substitute_port(&spec.cmd, port);
+    let url = spec
+        .url
+        .as_deref()
+        .map(|u| substitute_port(u, port))
+        .or_else(|| {
+            (spec.kind == crate::config::ServiceKind::Frontend)
+                .then(|| port.map(|p| format!("http://127.0.0.1:{p}")))
+                .flatten()
+        });
+    let health = spec.health.as_deref().map(|h| substitute_port(h, port));
+    let cwd = match &spec.cwd {
+        Some(rel) if !rel.trim().is_empty() => workspace_dir.join(rel),
+        _ => workspace_dir.to_path_buf(),
+    };
+    if !cwd.is_dir() {
+        return Err(format!("服务 {} 的工作目录不存在：{}", spec.name, cwd.display()));
+    }
+
+    let log_path = log_file_path(&env.id, &spec.name);
+    if let Some(parent) = log_path.parent() {
+        fs::create_dir_all(parent).map_err(|e| format!("无法创建日志目录：{e}"))?;
+    }
+    let stdout_file = OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&log_path)
+        .map_err(|e| format!("无法打开日志文件：{e}"))?;
+    let stderr_file = stdout_file
+        .try_clone()
+        .map_err(|e| format!("无法复制日志句柄：{e}"))?;
+
+    #[cfg(target_os = "windows")]
+    let mut cmd = {
+        let mut c = Command::new("cmd.exe");
+        c.args(["/C", &cmd_str]);
+        c.creation_flags(CREATE_NO_WINDOW | DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP);
+        c
+    };
+    #[cfg(not(target_os = "windows"))]
+    let mut cmd = {
+        let mut c = Command::new("sh");
+        c.args(["-c", &cmd_str]);
+        c
+    };
+    cmd.current_dir(&cwd)
+        .stdin(Stdio::null())
+        .stdout(Stdio::from(stdout_file))
+        .stderr(Stdio::from(stderr_file));
+
+    if let Some(p) = port {
+        let env_key = spec.port_env.as_deref().unwrap_or("PORT");
+        cmd.env(env_key, p.to_string());
+    }
+    for (k, v) in &spec.env {
+        cmd.env(k, substitute_port(v, port));
+    }
+
+    let child = cmd
+        .spawn()
+        .map_err(|e| format!("启动服务 {} 失败：{e}", spec.name))?;
+    Ok(ServiceLease {
+        pid: Some(child.id()),
+        port,
+        url,
+        health,
+        started_at: Some(now_ms()),
+        log_path: Some(strip_win_prefix(&log_path)),
+        desired_running: true,
+    })
+}
+
+fn service_status_json(
+    spec: &ServiceSpec,
+    lease: Option<&ServiceLease>,
+    allocated_port: Option<u16>,
+) -> Value {
+    let pid = lease.and_then(|l| l.pid);
+    let alive = pid.is_some_and(is_pid_alive);
+    let port = lease.and_then(|l| l.port).or(allocated_port).or(spec.port);
+    let url = lease
+        .and_then(|l| l.url.clone())
+        .or_else(|| spec.url.as_deref().map(|u| substitute_port(u, port)));
+    let health = lease
+        .and_then(|l| l.health.clone())
+        .or_else(|| spec.health.as_deref().map(|h| substitute_port(h, port)));
+    let port_listening = port.is_some_and(is_port_open);
+
+    let state = if alive {
+        match health.as_deref() {
+            Some("none") => "running",
+            Some(h) if h.starts_with("http://") || h.starts_with("https://") => {
+                if probe_http_local(h) {
+                    "running"
+                } else if port_listening {
+                    "unhealthy"
+                } else {
+                    "starting"
+                }
+            }
+            Some("tcp") | None if port.is_some() => {
+                if port_listening {
+                    "running"
+                } else {
+                    "starting"
+                }
+            }
+            _ => "running",
+        }
+    } else if lease.is_some_and(|l| l.desired_running) {
+        if port_listening {
+            "orphaned"
+        } else {
+            "crashed"
+        }
+    } else if port_listening {
+        "external"
+    } else {
+        "stopped"
+    };
+
+    json!({
+        "name": spec.name,
+        "kind": spec.kind.as_str(),
+        "cmd": spec.cmd,
+        "port": port,
+        "autoPort": spec.auto_port,
+        "url": url,
+        "health": health,
+        "dependsOn": spec.depends_on,
+        "pid": if alive { pid } else { None },
+        "state": state,
+        "startedAt": lease.and_then(|l| l.started_at),
+        "hasLogs": lease.and_then(|l| l.log_path.as_deref()).is_some_and(|p| Path::new(p).is_file()),
+    })
+}
+
+pub fn build_env_status(store: &RegistryStore, env: &RegisteredEnv) -> Value {
+    let cfg_path = Path::new(&env.config_path);
+    let (cfg, config_error): (Option<EnvConfig>, Option<String>) = match load_config(cfg_path) {
+        Ok((c, _)) => (Some(c), None),
+        Err(e) => (None, Some(e)),
+    };
+    let services: Vec<Value> = match cfg {
+        Some(ref c) => c
+            .services
+            .iter()
+            .map(|spec| {
+                let lease = env.leases.get(&spec.name);
+                let allocated = store.ports.get(&format!("{}::{}", env.id, spec.name)).copied();
+                service_status_json(spec, lease, allocated)
+            })
+            .collect(),
+        None => vec![],
+    };
+
+    let running = services.iter().filter(|s| s["state"] == "running").count();
+    let starting = services.iter().filter(|s| s["state"] == "starting").count();
+    let issue = services
+        .iter()
+        .filter(|s| matches!(s["state"].as_str(), Some("crashed" | "unhealthy" | "orphaned")))
+        .count();
+    let overall = if config_error.is_some() {
+        "error"
+    } else if issue > 0 {
+        "issue"
+    } else if starting > 0 {
+        "starting"
+    } else if running > 0 && running == services.len() {
+        "running"
+    } else if running > 0 {
+        "partial"
+    } else {
+        "stopped"
+    };
+
+    json!({
+        "id": env.id,
+        "name": env.name,
+        "repo": env.repo,
+        "worktree": env.worktree,
+        "configPath": env.config_path,
+        "workspaceDir": env.workspace_dir,
+        "configError": config_error,
+        "state": overall,
+        "runningCount": running,
+        "totalCount": services.len(),
+        "services": services,
+    })
+}
+
+pub fn list_all(dir: &Path) -> Value {
+    let store = RegistryStore::load(dir);
+    let envs: Vec<Value> = store
+        .envs
+        .values()
+        .map(|env| build_env_status(&store, env))
+        .collect();
+    let running_services: usize = envs
+        .iter()
+        .map(|e| e["runningCount"].as_u64().unwrap_or(0) as usize)
+        .sum();
+    let total_services: usize = envs
+        .iter()
+        .map(|e| e["totalCount"].as_u64().unwrap_or(0) as usize)
+        .sum();
+    json!({
+        "envs": envs,
+        "summary": {
+            "envCount": envs.len(),
+            "runningServices": running_services,
+            "totalServices": total_services,
+        },
+        "dataDir": strip_win_prefix(dir),
+    })
+}
+
+pub fn start_env(dir: &Path, id: &str, only_service: Option<&str>) -> Result<Value, String> {
+    let mut store = RegistryStore::load(dir);
+    let env = store
+        .envs
+        .get(id)
+        .cloned()
+        .ok_or_else(|| format!("未找到环境：{id}"))?;
+    let (cfg, workspace_dir) = load_config(Path::new(&env.config_path))?;
+    let order = ordered_services(&cfg.services)?;
+    let mut updated = env.clone();
+    for idx in order {
+        let spec = &cfg.services[idx];
+        if let Some(target) = only_service {
+            if spec.name != target {
+                continue;
+            }
+        }
+        let lease = start_service(&mut store, &updated, &workspace_dir, spec)?;
+        updated.leases.insert(spec.name.clone(), lease);
+    }
+    if let Some(target) = only_service {
+        if !cfg.services.iter().any(|s| s.name == target) {
+            return Err(format!("环境 {} 中不存在服务：{target}", env.name));
+        }
+    }
+    updated.updated_at = now_ms();
+    store.envs.insert(id.to_string(), updated.clone());
+    store.save(dir)?;
+    Ok(build_env_status(&store, &updated))
+}
+
+pub fn stop_env(dir: &Path, id: &str, only_service: Option<&str>) -> Result<Value, String> {
+    let mut store = RegistryStore::load(dir);
+    let mut env = store
+        .envs
+        .get(id)
+        .cloned()
+        .ok_or_else(|| format!("未找到环境：{id}"))?;
+    let mut found = false;
+    for (name, lease) in env.leases.iter_mut() {
+        if let Some(target) = only_service {
+            if name != target {
+                continue;
+            }
+        }
+        found = true;
+        if let Some(pid) = lease.pid {
+            let _ = kill_process_tree(pid);
+        }
+        lease.pid = None;
+        lease.desired_running = false;
+    }
+    if let Some(target) = only_service {
+        if !found {
+            let (cfg, _) = load_config(Path::new(&env.config_path))?;
+            if !cfg.services.iter().any(|s| s.name == target) {
+                return Err(format!("环境 {} 中不存在服务：{target}", env.name));
+            }
+        }
+    }
+    env.updated_at = now_ms();
+    store.envs.insert(id.to_string(), env.clone());
+    store.save(dir)?;
+    Ok(build_env_status(&store, &env))
+}
+
+pub fn cleanup_stale_leases(dir: &Path) -> Result<Value, String> {
+    let mut store = RegistryStore::load(dir);
+    let mut cleaned = 0usize;
+    for env in store.envs.values_mut() {
+        for lease in env.leases.values_mut() {
+            if lease.desired_running && !lease.pid.is_some_and(is_pid_alive) {
+                lease.pid = None;
+                lease.desired_running = false;
+                cleaned += 1;
+            }
+        }
+    }
+    store.save(dir)?;
+    Ok(json!({ "cleaned": cleaned }))
+}
+
+pub fn open_url(url: &str) -> Result<(), String> {
+    let trimmed = url.trim();
+    if !(trimmed.starts_with("http://") || trimmed.starts_with("https://")) {
+        return Err("仅支持打开 http/https URL".into());
+    }
+    if trimmed.bytes().any(|b| b < 0x20 || b == 0x7f) {
+        return Err("URL 包含非法字符".into());
+    }
+    #[cfg(target_os = "windows")]
+    {
+        Command::new("rundll32.exe")
+            .args(["url.dll,FileProtocolHandler", trimmed])
+            .creation_flags(CREATE_NO_WINDOW)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .map_err(|e| format!("无法打开浏览器：{e}"))?;
+        Ok(())
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let bin = if cfg!(target_os = "macos") { "open" } else { "xdg-open" };
+        Command::new(bin)
+            .arg(trimmed)
+            .spawn()
+            .map_err(|e| format!("无法打开浏览器：{e}"))?;
+        Ok(())
+    }
+}
+
+pub fn open_folder(path: &str, target: &str) -> Result<(), String> {
+    let trimmed = path.trim();
+    if !Path::new(trimmed).is_dir() {
+        return Err(format!("目录不存在：{trimmed}"));
+    }
+    #[cfg(target_os = "windows")]
+    {
+        match target {
+            "files" => {
+                Command::new("explorer.exe")
+                    .arg(trimmed)
+                    .spawn()
+                    .map_err(|e| format!("无法打开文件管理器：{e}"))?;
+            }
+            "terminal" => {
+                let wt = Command::new("wt.exe").args(["-d", trimmed]).spawn();
+                if wt.is_err() {
+                    Command::new("cmd.exe")
+                        .args(["/c", "start", "", "/d", trimmed, "cmd.exe"])
+                        .creation_flags(CREATE_NO_WINDOW)
+                        .spawn()
+                        .map_err(|e| format!("无法打开终端：{e}"))?;
+                }
+            }
+            "vscode" => {
+                Command::new("cmd.exe")
+                    .args(["/c", "code", trimmed])
+                    .creation_flags(CREATE_NO_WINDOW)
+                    .spawn()
+                    .map_err(|e| format!("无法打开 VS Code：{e}"))?;
+            }
+            _ => return Err(format!("不支持的打开方式：{target}")),
+        }
+        Ok(())
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = target;
+        Err("当前平台暂不支持".into())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn redacts_tokens_and_passwords() {
+        assert_eq!(
+            redact("Authorization: Bearer secret-123"),
+            "Authorization: [redacted]"
+        );
+        assert_eq!(
+            redact("token=abc123&ok=1"),
+            "token=[redacted]&ok=1"
+        );
+        assert_eq!(
+            redact("using glpat-xyz987654 for api"),
+            "using glpat-[redacted] for api"
+        );
+    }
+}

@@ -1,0 +1,235 @@
+use crate::config::{env_id_for_dir, strip_win_prefix, EnvConfig};
+use serde::{Deserialize, Serialize};
+use std::{
+    collections::{BTreeMap, HashSet},
+    env, fs,
+    net::{TcpListener, TcpStream},
+    path::{Path, PathBuf},
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
+
+pub fn now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as u64
+}
+
+pub fn data_dir() -> PathBuf {
+    if let Some(custom) = env::var_os("HARNESS_LOCAL_DIR") {
+        return PathBuf::from(custom);
+    }
+    if let Some(local) = env::var_os("LOCALAPPDATA") {
+        return PathBuf::from(local).join("hmck").join("v2").join("local-environments");
+    }
+    if let Some(home) = env::var_os("USERPROFILE").or_else(|| env::var_os("HOME")) {
+        return PathBuf::from(home).join(".config").join("hmck").join("local-environments");
+    }
+    PathBuf::from(".harness-local")
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ServiceLease {
+    pub pid: Option<u32>,
+    pub port: Option<u16>,
+    pub url: Option<String>,
+    pub health: Option<String>,
+    pub started_at: Option<u64>,
+    pub log_path: Option<String>,
+    #[serde(default)]
+    pub desired_running: bool,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RegisteredEnv {
+    pub id: String,
+    pub name: String,
+    pub repo: String,
+    pub worktree: String,
+    pub config_path: String,
+    pub workspace_dir: String,
+    pub registered_at: u64,
+    #[serde(default)]
+    pub updated_at: u64,
+    #[serde(default)]
+    pub leases: BTreeMap<String, ServiceLease>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct RegistryStore {
+    #[serde(default)]
+    pub envs: BTreeMap<String, RegisteredEnv>,
+    /// Global port ledger mapping `"envId::serviceName"` -> allocated port.
+    #[serde(default)]
+    pub ports: BTreeMap<String, u16>,
+}
+
+impl RegistryStore {
+    pub fn file(dir: &Path) -> PathBuf {
+        dir.join("registry.json")
+    }
+
+    pub fn load(dir: &Path) -> Self {
+        let file = Self::file(dir);
+        let Ok(raw) = fs::read(&file) else {
+            return Self::default();
+        };
+        serde_json::from_slice(&raw).unwrap_or_default()
+    }
+
+    pub fn save(&self, dir: &Path) -> Result<(), String> {
+        fs::create_dir_all(dir).map_err(|e| format!("无法创建状态目录：{e}"))?;
+        let file = Self::file(dir);
+        let tmp = dir.join("registry.json.tmp");
+        let data = serde_json::to_vec_pretty(self).map_err(|e| format!("序列化注册表失败：{e}"))?;
+        fs::write(&tmp, data).map_err(|e| format!("写入注册表失败：{e}"))?;
+        fs::rename(&tmp, &file).map_err(|e| format!("更新注册表失败：{e}"))?;
+        Ok(())
+    }
+
+    pub fn upsert_env(
+        &mut self,
+        config_path: &Path,
+        workspace_dir: &Path,
+        cfg: &EnvConfig,
+    ) -> RegisteredEnv {
+        let id = env_id_for_dir(workspace_dir);
+        let ws_str = strip_win_prefix(workspace_dir);
+        let cfg_str = strip_win_prefix(config_path);
+        let folder_name = workspace_dir
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or(&cfg.name)
+            .to_string();
+        let repo = cfg
+            .repo
+            .clone()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| infer_repo_name(workspace_dir, &cfg.name));
+        let worktree = cfg
+            .worktree
+            .clone()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or(folder_name);
+        let now = now_ms();
+        let entry = self.envs.entry(id.clone()).or_insert_with(|| RegisteredEnv {
+            id: id.clone(),
+            name: cfg.name.clone(),
+            repo: repo.clone(),
+            worktree: worktree.clone(),
+            config_path: cfg_str.clone(),
+            workspace_dir: ws_str.clone(),
+            registered_at: now,
+            updated_at: now,
+            leases: BTreeMap::new(),
+        });
+        entry.name = cfg.name.clone();
+        entry.repo = repo;
+        entry.worktree = worktree;
+        entry.config_path = cfg_str;
+        entry.workspace_dir = ws_str;
+        entry.updated_at = now;
+        entry.clone()
+    }
+
+    pub fn allocate_port(
+        &mut self,
+        env_id: &str,
+        service_name: &str,
+        preferred: Option<u16>,
+        auto_port: bool,
+    ) -> Option<u16> {
+        let base = preferred?;
+        let key = format!("{env_id}::{service_name}");
+        if !auto_port {
+            self.ports.insert(key, base);
+            return Some(base);
+        }
+        let other_leased: HashSet<u16> = self
+            .ports
+            .iter()
+            .filter(|(k, _)| k.as_str() != key)
+            .map(|(_, &p)| p)
+            .collect();
+        if let Some(&existing) = self.ports.get(&key) {
+            if !other_leased.contains(&existing) {
+                return Some(existing);
+            }
+        }
+        for offset in 0..200u16 {
+            let candidate = base.checked_add(offset)?;
+            if other_leased.contains(&candidate) {
+                continue;
+            }
+            if is_port_free(candidate) {
+                self.ports.insert(key, candidate);
+                return Some(candidate);
+            }
+        }
+        self.ports.insert(key, base);
+        Some(base)
+    }
+
+    pub fn release_env_ports(&mut self, env_id: &str) {
+        let prefix = format!("{env_id}::");
+        self.ports.retain(|k, _| !k.starts_with(&prefix));
+    }
+}
+
+fn infer_repo_name(workspace_dir: &Path, fallback: &str) -> String {
+    // If path contains `.worktrees/<name>`, group under the parent repository name.
+    let norm = strip_win_prefix(workspace_dir).replace('\\', "/");
+    if let Some(pos) = norm.find("/.worktrees/") {
+        let repo_part = &norm[..pos];
+        if let Some(name) = repo_part.rsplit('/').next().filter(|s| !s.is_empty()) {
+            return name.to_string();
+        }
+    }
+    workspace_dir
+        .file_name()
+        .and_then(|s| s.to_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or(fallback)
+        .to_string()
+}
+
+pub fn is_port_free(port: u16) -> bool {
+    TcpListener::bind(("127.0.0.1", port)).is_ok()
+}
+
+pub fn is_port_open(port: u16) -> bool {
+    let addr = std::net::SocketAddr::from(([127, 0, 0, 1], port));
+    TcpStream::connect_timeout(&addr, Duration::from_millis(250)).is_ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn allocates_non_overlapping_ports_across_worktrees() {
+        let mut store = RegistryStore::default();
+        let p1 = store.allocate_port("env-a", "web", Some(5173), true).unwrap();
+        let p2 = store.allocate_port("env-b", "web", Some(5173), true).unwrap();
+        assert_ne!(p1, p2);
+        // Re-allocating for same env keeps the existing lease.
+        assert_eq!(store.allocate_port("env-a", "web", Some(5173), true).unwrap(), p1);
+        store.release_env_ports("env-a");
+        assert!(!store.ports.contains_key("env-a::web"));
+    }
+
+    #[test]
+    fn infers_repo_name_for_worktree_paths() {
+        assert_eq!(
+            infer_repo_name(Path::new(r"C:\projects\demo\.worktrees\feat-a"), "fallback"),
+            "demo"
+        );
+        assert_eq!(
+            infer_repo_name(Path::new(r"C:\projects\demo"), "fallback"),
+            "demo"
+        );
+    }
+}

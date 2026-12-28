@@ -1,0 +1,273 @@
+use crate::{
+    config::{load_config, resolve_config_path},
+    process::{build_env_status, cleanup_stale_leases, list_all, read_log_tail, start_env, stop_env},
+    registry::{data_dir, RegistryStore},
+};
+use serde_json::{json, Value};
+use std::io::{self, BufRead, Write};
+use std::path::Path;
+
+const PROTOCOL_VERSION: &str = "2024-11-05";
+
+fn tool_definitions() -> Value {
+    json!([
+        {
+            "name": "env_list",
+            "description": "List all registered local development environments across repos and worktrees with live service states, ports, and URLs. Always call this before starting an environment to avoid duplicate launches.",
+            "inputSchema": { "type": "object", "properties": {}, "additionalProperties": false }
+        },
+        {
+            "name": "env_register",
+            "description": "Register or refresh a local environment from an hd.yaml / hd.json path or a project/worktree directory containing one.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "configPath": { "type": "string", "description": "Path to hd.yaml, hd.json, or project directory" }
+                },
+                "required": ["configPath"]
+            }
+        },
+        {
+            "name": "env_validate",
+            "description": "Validate an hd.yaml / hd.json configuration file and report errors or dependency order.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "configPath": { "type": "string", "description": "Path to hd.yaml, hd.json, or project directory" }
+                },
+                "required": ["configPath"]
+            }
+        },
+        {
+            "name": "env_up",
+            "description": "Start a registered local environment (all services in dependsOn order) or a single service.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "id": { "type": "string", "description": "Environment ID from env_list or env_register" },
+                    "service": { "type": "string", "description": "Optional single service name" }
+                },
+                "required": ["id"]
+            }
+        },
+        {
+            "name": "env_down",
+            "description": "Stop a running environment or a single service (kills full process tree).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "id": { "type": "string" },
+                    "service": { "type": "string" }
+                },
+                "required": ["id"]
+            }
+        },
+        {
+            "name": "env_restart",
+            "description": "Restart a running environment or a single service.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "id": { "type": "string" },
+                    "service": { "type": "string" }
+                },
+                "required": ["id"]
+            }
+        },
+        {
+            "name": "env_status",
+            "description": "Get live status, health probe result, URL, PID, and leased port for one environment.",
+            "inputSchema": {
+                "type": "object",
+                "properties": { "id": { "type": "string" } },
+                "required": ["id"]
+            }
+        },
+        {
+            "name": "env_logs",
+            "description": "Read bounded, redacted tail logs for a service inside an environment.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "id": { "type": "string" },
+                    "service": { "type": "string" },
+                    "tail": { "type": "integer", "minimum": 1, "maximum": 1000, "default": 200 }
+                },
+                "required": ["id", "service"]
+            }
+        },
+        {
+            "name": "env_cleanup_stale",
+            "description": "Clear stale/crashed leases whose processes have already exited.",
+            "inputSchema": { "type": "object", "properties": {}, "additionalProperties": false }
+        }
+    ])
+}
+
+fn call_tool(dir: &Path, name: &str, args: &Value) -> Result<Value, String> {
+    match name {
+        "env_list" => Ok(list_all(dir)),
+        "env_register" => {
+            let input = args
+                .get("configPath")
+                .and_then(Value::as_str)
+                .ok_or("缺少 configPath")?;
+            let path = resolve_config_path(input)?;
+            let (cfg, ws) = load_config(&path)?;
+            let mut store = RegistryStore::load(dir);
+            let env = store.upsert_env(&path, &ws, &cfg);
+            store.save(dir)?;
+            Ok(build_env_status(&store, &env))
+        }
+        "env_validate" => {
+            let input = args
+                .get("configPath")
+                .and_then(Value::as_str)
+                .ok_or("缺少 configPath")?;
+            let path = resolve_config_path(input)?;
+            let (cfg, ws) = load_config(&path)?;
+            Ok(json!({
+                "ok": true,
+                "configPath": path.to_string_lossy(),
+                "workspaceDir": ws.to_string_lossy(),
+                "name": cfg.name,
+                "services": cfg.services,
+            }))
+        }
+        "env_up" => {
+            let id = args.get("id").and_then(Value::as_str).ok_or("缺少 id")?;
+            let svc = args.get("service").and_then(Value::as_str);
+            start_env(dir, id, svc)
+        }
+        "env_down" => {
+            let id = args.get("id").and_then(Value::as_str).ok_or("缺少 id")?;
+            let svc = args.get("service").and_then(Value::as_str);
+            stop_env(dir, id, svc)
+        }
+        "env_restart" => {
+            let id = args.get("id").and_then(Value::as_str).ok_or("缺少 id")?;
+            let svc = args.get("service").and_then(Value::as_str);
+            let _ = stop_env(dir, id, svc);
+            start_env(dir, id, svc)
+        }
+        "env_status" => {
+            let id = args.get("id").and_then(Value::as_str).ok_or("缺少 id")?;
+            let store = RegistryStore::load(dir);
+            let env = store
+                .envs
+                .get(id)
+                .ok_or_else(|| format!("未找到环境：{id}"))?;
+            Ok(build_env_status(&store, env))
+        }
+        "env_logs" => {
+            let id = args.get("id").and_then(Value::as_str).ok_or("缺少 id")?;
+            let svc = args
+                .get("service")
+                .and_then(Value::as_str)
+                .ok_or("缺少 service")?;
+            let tail = args
+                .get("tail")
+                .and_then(Value::as_u64)
+                .map(|n| n as usize)
+                .unwrap_or(200);
+            let store = RegistryStore::load(dir);
+            let env = store
+                .envs
+                .get(id)
+                .ok_or_else(|| format!("未找到环境：{id}"))?;
+            let log = env
+                .leases
+                .get(svc)
+                .and_then(|l| l.log_path.as_deref())
+                .map(|p| read_log_tail(Path::new(p), tail))
+                .unwrap_or_default();
+            Ok(json!({ "id": id, "service": svc, "logs": log }))
+        }
+        "env_cleanup_stale" => cleanup_stale_leases(dir),
+        _ => Err(format!("未知工具：{name}")),
+    }
+}
+
+pub fn run_stdio() -> i32 {
+    let dir = data_dir();
+    let stdin = io::stdin();
+    let mut stdout = io::stdout();
+    for line in stdin.lock().lines() {
+        let Ok(line) = line else { break };
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let Ok(req) = serde_json::from_str::<Value>(trimmed) else {
+            continue;
+        };
+        let id = req.get("id").cloned();
+        let method = req.get("method").and_then(Value::as_str).unwrap_or("");
+        let params = req.get("params").cloned().unwrap_or_else(|| json!({}));
+
+        // Notifications have no id and expect no response.
+        if id.is_none() || method.starts_with("notifications/") {
+            continue;
+        }
+
+        let response = match method {
+            "initialize" => json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "result": {
+                    "protocolVersion": PROTOCOL_VERSION,
+                    "capabilities": { "tools": {} },
+                    "serverInfo": {
+                        "name": "harness-local",
+                        "version": env!("CARGO_PKG_VERSION"),
+                    }
+                }
+            }),
+            "tools/list" => json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "result": { "tools": tool_definitions() }
+            }),
+            "tools/call" => {
+                let name = params.get("name").and_then(Value::as_str).unwrap_or("");
+                let arguments = params
+                    .get("arguments")
+                    .cloned()
+                    .unwrap_or_else(|| json!({}));
+                match call_tool(&dir, name, &arguments) {
+                    Ok(value) => json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "result": {
+                            "content": [{
+                                "type": "text",
+                                "text": serde_json::to_string_pretty(&value).unwrap_or_default()
+                            }],
+                            "isError": false
+                        }
+                    }),
+                    Err(err) => json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "result": {
+                            "content": [{ "type": "text", "text": err }],
+                            "isError": true
+                        }
+                    }),
+                }
+            }
+            "ping" => json!({ "jsonrpc": "2.0", "id": id, "result": {} }),
+            _ => json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "error": { "code": -32601, "message": format!("Method not found: {method}") }
+            }),
+        };
+
+        if let Ok(encoded) = serde_json::to_string(&response) {
+            let _ = writeln!(stdout, "{encoded}");
+            let _ = stdout.flush();
+        }
+    }
+    0
+}

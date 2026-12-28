@@ -1,0 +1,52 @@
+{
+  "id": "harness-local",
+  "name": "Harness Local",
+  "version": "0.1.0",
+  "protocol": 2,
+  "engines": {
+    "harnessDesk": "^2.0.0"
+  },
+  "platforms": [
+    "win32-x64"
+  ],
+  "entries": {
+    "gui": "ui/index.html",
+    "service": {
+      "runtime": "native",
+      "file": "harness-local.exe",
+      "args": ["hd-service"]
+    },
+    "cli": {
+      "runtime": "native",
+      "file": "harness-local.exe"
+    },
+    "mcp": {
+      "runtime": "native",
+      "file": "harness-local.exe",
+      "args": ["mcp"]
+    }
+  },
+  "methods": [
+    "list",
+    "register",
+    "unregister",
+    "validate",
+    "start",
+    "stop",
+    "restart",
+    "logs",
+    "openUrl",
+    "openFolder",
+    "mcpInfo",
+    "cleanupStale"
+  ],
+  "permissions": [
+    "filesystem",
+    "external",
+    "copy"
+  ],
+  "contributes": {
+    "label": "本地环境",
+    "background": true
+  }
+}

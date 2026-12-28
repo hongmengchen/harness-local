@@ -1,0 +1,5 @@
+/target
+/v2/out
+*.log
+*.tmp
+settings.json
