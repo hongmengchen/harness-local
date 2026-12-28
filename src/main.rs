@@ -4,7 +4,7 @@ mod mcp;
 mod process;
 mod registry;
 
-use config::{load_config, resolve_config_path};
+use config::{load_config, resolve_config_path, strip_win_prefix};
 use process::{build_env_status, cleanup_stale_leases, list_all, read_log_tail, start_env, stop_env};
 use registry::{data_dir, RegistryStore};
 use serde_json::{json, Value};
@@ -74,7 +74,8 @@ fn run_cli(cmd: &str, args: &[String]) -> Result<Value, String> {
             Ok(json!({
                 "ok": true,
                 "name": cfg.name,
-                "workspaceDir": ws.to_string_lossy(),
+                "configPath": strip_win_prefix(&path),
+                "workspaceDir": strip_win_prefix(&ws),
                 "services": cfg.services,
             }))
         }

@@ -109,17 +109,19 @@ pub fn resolve_config_path(input: &str) -> Result<PathBuf, String> {
 }
 
 pub fn load_config(path: &Path) -> Result<(EnvConfig, PathBuf), String> {
-    let raw = fs::read_to_string(path)
+    let raw_full = fs::read_to_string(path)
         .map_err(|e| format!("无法读取配置文件 {}：{e}", path.display()))?;
+    // Strip UTF-8 BOM emitted by PowerShell 5.1 / Notepad.
+    let raw = raw_full.strip_prefix('\u{FEFF}').unwrap_or(&raw_full);
     let ext = path
         .extension()
         .and_then(|s| s.to_str())
         .unwrap_or("")
         .to_ascii_lowercase();
     let cfg: EnvConfig = if ext == "json" {
-        serde_json::from_str(&raw).map_err(|e| format!("JSON 配置解析失败：{e}"))?
+        serde_json::from_str(raw).map_err(|e| format!("JSON 配置解析失败：{e}"))?
     } else {
-        serde_yaml::from_str(&raw).map_err(|e| format!("YAML 配置解析失败：{e}"))?
+        serde_yaml::from_str(raw).map_err(|e| format!("YAML 配置解析失败：{e}"))?
     };
     let root = path
         .parent()

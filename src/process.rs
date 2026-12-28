@@ -18,8 +18,6 @@ use std::os::windows::process::CommandExt;
 #[cfg(target_os = "windows")]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 #[cfg(target_os = "windows")]
-const DETACHED_PROCESS: u32 = 0x0000_0008;
-#[cfg(target_os = "windows")]
 const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
 
 pub fn redact(text: &str) -> String {
@@ -276,7 +274,9 @@ fn start_service(
     let mut cmd = {
         let mut c = Command::new("cmd.exe");
         c.args(["/C", &cmd_str]);
-        c.creation_flags(CREATE_NO_WINDOW | DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP);
+        // Do not combine DETACHED_PROCESS with CREATE_NO_WINDOW: cmd.exe drops
+        // inherited stdout/stderr handles when both flags are set.
+        c.creation_flags(CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP);
         c
     };
     #[cfg(not(target_os = "windows"))]
@@ -630,5 +630,35 @@ mod tests {
             redact("using glpat-xyz987654 for api"),
             "using glpat-[redacted] for api"
         );
+    }
+
+    #[test]
+    fn captures_and_redacts_service_logs() {
+        let dir = std::env::temp_dir().join(format!("hl-log-test-{}", now_ms()));
+        fs::create_dir_all(&dir).unwrap();
+        let cfg_file = dir.join("hd.yaml");
+        fs::write(
+            &cfg_file,
+            "\u{FEFF}schemaVersion: 1\nname: log-test\nservices:\n  - name: echoer\n    kind: worker\n    cmd: \"echo hello && echo Authorization: Bearer test-secret\"\n    health: none\n",
+        )
+        .unwrap();
+        let (cfg, ws) = load_config(&cfg_file).unwrap();
+        let mut store = RegistryStore::default();
+        let env = store.upsert_env(&cfg_file, &ws, &cfg);
+        store.save(&dir).unwrap();
+        let started = start_env(&dir, &env.id, Some("echoer")).unwrap();
+        assert_eq!(started["services"][0]["name"], "echoer");
+        std::thread::sleep(Duration::from_millis(700));
+        let store2 = RegistryStore::load(&dir);
+        let log_path = store2.envs[&env.id].leases["echoer"]
+            .log_path
+            .as_deref()
+            .unwrap();
+        let logs = read_log_tail(Path::new(log_path), 50);
+        assert!(logs.contains("hello"), "expected captured stdout, got: {logs:?}");
+        assert!(logs.contains("[redacted]"), "expected redacted secret, got: {logs:?}");
+        assert!(!logs.contains("test-secret"), "secret leaked in logs: {logs:?}");
+        let _ = stop_env(&dir, &env.id, None);
+        let _ = fs::remove_dir_all(&dir);
     }
 }

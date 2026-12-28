@@ -1,5 +1,5 @@
 use crate::{
-    config::{load_config, resolve_config_path},
+    config::{load_config, resolve_config_path, strip_win_prefix},
     process::{build_env_status, cleanup_stale_leases, list_all, read_log_tail, start_env, stop_env},
     registry::{data_dir, RegistryStore},
 };
@@ -100,6 +100,18 @@ fn tool_definitions() -> Value {
             "name": "env_cleanup_stale",
             "description": "Clear stale/crashed leases whose processes have already exited.",
             "inputSchema": { "type": "object", "properties": {}, "additionalProperties": false }
+        },
+        {
+            "name": "env_unregister",
+            "description": "Stop (by default) and remove a registered environment and its leased ports from the local registry.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "id": { "type": "string", "description": "Environment ID to remove" },
+                    "stop": { "type": "boolean", "default": true }
+                },
+                "required": ["id"]
+            }
         }
     ])
 }
@@ -128,8 +140,8 @@ fn call_tool(dir: &Path, name: &str, args: &Value) -> Result<Value, String> {
             let (cfg, ws) = load_config(&path)?;
             Ok(json!({
                 "ok": true,
-                "configPath": path.to_string_lossy(),
-                "workspaceDir": ws.to_string_lossy(),
+                "configPath": strip_win_prefix(&path),
+                "workspaceDir": strip_win_prefix(&ws),
                 "name": cfg.name,
                 "services": cfg.services,
             }))
@@ -184,6 +196,18 @@ fn call_tool(dir: &Path, name: &str, args: &Value) -> Result<Value, String> {
             Ok(json!({ "id": id, "service": svc, "logs": log }))
         }
         "env_cleanup_stale" => cleanup_stale_leases(dir),
+        "env_unregister" => {
+            let id = args.get("id").and_then(Value::as_str).ok_or("缺少 id")?;
+            let stop = args.get("stop").and_then(Value::as_bool).unwrap_or(true);
+            if stop {
+                let _ = stop_env(dir, id, None);
+            }
+            let mut store = RegistryStore::load(dir);
+            store.envs.remove(id);
+            store.release_env_ports(id);
+            store.save(dir)?;
+            Ok(json!({ "ok": true, "id": id }))
+        }
         _ => Err(format!("未知工具：{name}")),
     }
 }
