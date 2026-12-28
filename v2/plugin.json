@@ -19,11 +19,6 @@
     "cli": {
       "runtime": "native",
       "file": "harness-local.exe"
-    },
-    "mcp": {
-      "runtime": "native",
-      "file": "harness-local.exe",
-      "args": ["mcp"]
     }
   },
   "methods": [
