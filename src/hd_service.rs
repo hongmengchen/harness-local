@@ -2,7 +2,7 @@ use crate::{
     config::{load_config, resolve_config_path, strip_win_prefix},
     process::{
         build_env_status, cleanup_stale_leases, list_all, open_folder, open_url, read_log_tail,
-        start_env, stop_env,
+        start_env, stop_env, stop_pid, StartOptions,
     },
     registry::{data_dir, RegistryStore},
 };
@@ -67,7 +67,11 @@ fn handle(dir: &Path, method: &str, args: &[Value]) -> Result<Value, String> {
             let obj = arg_val(args, 0).ok_or("缺少参数")?;
             let id = obj.get("id").and_then(Value::as_str).ok_or("缺少 id")?;
             let service = obj.get("service").and_then(Value::as_str);
-            start_env(dir, id, service)
+            let opts = StartOptions {
+                new_port: obj.get("newPort").and_then(Value::as_bool).unwrap_or(false),
+                port: obj.get("port").and_then(Value::as_u64).and_then(|p| u16::try_from(p).ok()),
+            };
+            start_env(dir, id, service, opts)
         }
         "stop" => {
             let obj = arg_val(args, 0).ok_or("缺少参数")?;
@@ -79,8 +83,21 @@ fn handle(dir: &Path, method: &str, args: &[Value]) -> Result<Value, String> {
             let obj = arg_val(args, 0).ok_or("缺少参数")?;
             let id = obj.get("id").and_then(Value::as_str).ok_or("缺少 id")?;
             let service = obj.get("service").and_then(Value::as_str);
+            let opts = StartOptions {
+                new_port: obj.get("newPort").and_then(Value::as_bool).unwrap_or(false),
+                port: obj.get("port").and_then(Value::as_u64).and_then(|p| u16::try_from(p).ok()),
+            };
             let _ = stop_env(dir, id, service);
-            start_env(dir, id, service)
+            start_env(dir, id, service, opts)
+        }
+        "stopPid" => {
+            let obj = arg_val(args, 0).ok_or("缺少参数")?;
+            let pid = obj
+                .get("pid")
+                .and_then(Value::as_u64)
+                .and_then(|p| u32::try_from(p).ok())
+                .ok_or("缺少有效的 pid")?;
+            stop_pid(pid)
         }
         "logs" => {
             let obj = arg_val(args, 0).ok_or("缺少参数")?;

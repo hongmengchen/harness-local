@@ -104,6 +104,7 @@ button:focus-visible, input:focus-visible { outline: 2px solid var(--accent); ou
   background: var(--panel);
 }
 .notice.error { color: var(--warn); border-color: color-mix(in srgb, var(--warn) 35%, transparent); background: color-mix(in srgb, var(--warn) 10%, transparent); }
+.notice.warn { color: var(--gold); border-color: color-mix(in srgb, var(--gold) 35%, transparent); background: color-mix(in srgb, var(--gold) 10%, transparent); }
 .notice.ok { color: var(--ok); border-color: color-mix(in srgb, var(--ok) 35%, transparent); background: color-mix(in srgb, var(--ok) 10%, transparent); }
 
 .scroll { flex: 1; min-height: 0; overflow: auto; padding: 16px 20px 28px; display: flex; flex-direction: column; gap: 18px; }
@@ -187,9 +188,52 @@ button:focus-visible, input:focus-visible { outline: 2px solid var(--accent); ou
 .dot.crashed, .dot.error { background: var(--warn); border-color: var(--warn); }
 
 .svc-endpoint { display: flex; align-items: center; gap: 8px; min-width: 0; color: var(--muted); font-size: 11.5px; }
-.link-btn { border: 0; padding: 0; background: none; color: var(--accent); font-size: 11.5px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.pid-tag {
+  padding: 1px 5px;
+  border-radius: 4px;
+  background: var(--raised);
+  color: var(--muted);
+  font: 10.5px/1.4 Consolas, 'Cascadia Mono', monospace;
+  white-space: nowrap;
+  flex: none;
+}
+.ext-cmd {
+  color: var(--muted);
+  font: 11px/1.4 Consolas, 'Cascadia Mono', monospace;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  min-width: 0;
+  opacity: 0.8;
+}
+.link-btn { border: 0; padding: 0; background: none; color: var(--accent); font-size: 11.5px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; flex: none; }
 .link-btn:hover { text-decoration: underline; }
 .svc-actions { display: flex; align-items: center; gap: 4px; }
+
+.bg-section {
+  border-top: 1px solid var(--line);
+  background: color-mix(in srgb, var(--base) 45%, var(--panel));
+  padding: 6px 14px 8px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.bg-heading {
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--muted);
+  padding: 2px 0;
+}
+.bg-row {
+  display: grid;
+  grid-template-columns: minmax(160px, 1.1fr) minmax(0, 2fr) auto;
+  align-items: center;
+  gap: 10px;
+  padding: 4px 0;
+  font-size: 11.5px;
+}
+.bg-detail { display: flex; align-items: center; gap: 8px; min-width: 0; color: var(--muted); }
+.bg-ports { font: 11px/1.4 Consolas, 'Cascadia Mono', monospace; color: var(--gold); white-space: nowrap; flex: none; }
 
 .drawer-backdrop {
   position: fixed;

@@ -173,6 +173,48 @@ impl RegistryStore {
         Some(base)
     }
 
+    /// Allocates a new unoccupied port (or validates an explicitly requested port) without
+    /// modifying the workspace hd.yaml file.
+    pub fn allocate_alternate_port(
+        &mut self,
+        env_id: &str,
+        service_name: &str,
+        preferred: Option<u16>,
+        requested_port: Option<u16>,
+    ) -> Result<u16, String> {
+        let key = format!("{env_id}::{service_name}");
+        if let Some(p) = requested_port {
+            if p == 0 {
+                return Err("端口号必须为 1-65535".into());
+            }
+            if !is_port_free(p) {
+                return Err(format!("端口 :{p} 已被占用，请更换其他端口"));
+            }
+            self.ports.insert(key, p);
+            return Ok(p);
+        }
+        let other_leased: HashSet<u16> = self
+            .ports
+            .iter()
+            .filter(|(k, _)| k.as_str() != key)
+            .map(|(_, &p)| p)
+            .collect();
+        let start = preferred.unwrap_or(3000).saturating_add(1);
+        for offset in 0..200u16 {
+            let Some(candidate) = start.checked_add(offset) else {
+                break;
+            };
+            if other_leased.contains(&candidate) {
+                continue;
+            }
+            if is_port_free(candidate) {
+                self.ports.insert(key, candidate);
+                return Ok(candidate);
+            }
+        }
+        Err(format!("未能为服务 {service_name} 找到空闲端口（起始 :{start}）"))
+    }
+
     pub fn release_env_ports(&mut self, env_id: &str) {
         let prefix = format!("{env_id}::");
         self.ports.retain(|k, _| !k.starts_with(&prefix));
@@ -253,6 +295,14 @@ mod tests {
         let port = listener.local_addr().unwrap().port();
         assert!(is_port_open(port), "expected IPv6 listener on ::1:{port} to be detected");
         assert!(!is_port_free(port), "expected occupied ::1:{port} to not be free");
+        let mut store = RegistryStore::default();
+        let alt = store
+            .allocate_alternate_port("env-x", "web", Some(port), None)
+            .unwrap();
+        assert_ne!(alt, port);
+        assert!(store
+            .allocate_alternate_port("env-x", "web", Some(port), Some(port))
+            .is_err());
         drop(listener);
     }
 }

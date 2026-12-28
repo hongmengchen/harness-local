@@ -3,9 +3,13 @@ mod hd_service;
 mod mcp;
 mod process;
 mod registry;
+mod win_proc;
 
 use config::{load_config, resolve_config_path, strip_win_prefix};
-use process::{build_env_status, cleanup_stale_leases, list_all, read_log_tail, start_env, stop_env};
+use process::{
+    build_env_status, cleanup_stale_leases, list_all, read_log_tail, start_env, stop_env, stop_pid,
+    StartOptions,
+};
 use registry::{data_dir, RegistryStore};
 use serde_json::{json, Value};
 use std::{env, path::Path};
@@ -80,9 +84,9 @@ fn run_cli(cmd: &str, args: &[String]) -> Result<Value, String> {
             }))
         }
         "up" => {
-            let id = args.first().ok_or("用法：harness-local up <envId> [service]")?;
-            let svc = args.get(1).map(String::as_str);
-            start_env(&dir, id, svc)
+            let id = args.first().ok_or("用法：harness-local up <envId> [service] [--new-port|--port <p>]")?;
+            let (svc, opts) = parse_start_args(&args[1..])?;
+            start_env(&dir, id, svc, opts)
         }
         "down" => {
             let id = args.first().ok_or("用法：harness-local down <envId> [service]")?;
@@ -90,10 +94,17 @@ fn run_cli(cmd: &str, args: &[String]) -> Result<Value, String> {
             stop_env(&dir, id, svc)
         }
         "restart" => {
-            let id = args.first().ok_or("用法：harness-local restart <envId> [service]")?;
-            let svc = args.get(1).map(String::as_str);
+            let id = args.first().ok_or("用法：harness-local restart <envId> [service] [--new-port|--port <p>]")?;
+            let (svc, opts) = parse_start_args(&args[1..])?;
             let _ = stop_env(&dir, id, svc);
-            start_env(&dir, id, svc)
+            start_env(&dir, id, svc, opts)
+        }
+        "stop-pid" => {
+            let pid = args
+                .first()
+                .and_then(|s| s.parse::<u32>().ok())
+                .ok_or("用法：harness-local stop-pid <pid>")?;
+            stop_pid(pid)
         }
         "status" => {
             let id = args.first().ok_or("用法：harness-local status <envId>")?;
@@ -129,6 +140,29 @@ fn run_cli(cmd: &str, args: &[String]) -> Result<Value, String> {
     }
 }
 
+fn parse_start_args(args: &[String]) -> Result<(Option<&str>, StartOptions), String> {
+    let mut svc: Option<&str> = None;
+    let mut opts = StartOptions::default();
+    let mut i = 0usize;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--new-port" => opts.new_port = true,
+            "--port" => {
+                let p = args
+                    .get(i + 1)
+                    .and_then(|s| s.parse::<u16>().ok())
+                    .ok_or("--port 需要 1-65535 的整数")?;
+                opts.port = Some(p);
+                i += 1;
+            }
+            other if svc.is_none() && !other.starts_with('-') => svc = Some(other),
+            other => return Err(format!("未知参数：{other}")),
+        }
+        i += 1;
+    }
+    Ok((svc, opts))
+}
+
 fn usage() -> String {
     "harness-local — 本地多工作区开发环境管理工具（GUI / CLI / MCP）\n\
      用法：\n\
@@ -137,9 +171,10 @@ fn usage() -> String {
        harness-local [--json] list                      查看本机所有已登记环境与服务状态\n\
        harness-local [--json] register <hd.yaml|dir>    登记或刷新工作区环境\n\
        harness-local [--json] validate <hd.yaml|dir>    校验环境配置\n\
-       harness-local [--json] up <envId> [service]      启动整个环境或单个服务\n\
+       harness-local [--json] up <envId> [service] [--new-port|--port <p>]  启动整个环境或单个服务\n\
        harness-local [--json] down <envId> [service]    停止整个环境或单个服务\n\
-       harness-local [--json] restart <envId> [service] 重启整个环境或单个服务\n\
+       harness-local [--json] restart <envId> [service] [--new-port|--port <p>] 重启整个环境或单个服务\n\
+       harness-local [--json] stop-pid <pid>            停止指定外部/后台进程树\n\
        harness-local [--json] status <envId>            查看单个环境实时状态\n\
        harness-local [--json] logs <envId> <service> [n] 查看脱敏日志尾部\n\
        harness-local [--json] cleanup-stale             清理已退出的异常租约"

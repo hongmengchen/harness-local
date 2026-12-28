@@ -1,6 +1,9 @@
 use crate::{
     config::{load_config, resolve_config_path, strip_win_prefix},
-    process::{build_env_status, cleanup_stale_leases, list_all, read_log_tail, start_env, stop_env},
+    process::{
+        build_env_status, cleanup_stale_leases, list_all, read_log_tail, start_env, stop_env,
+        stop_pid, StartOptions,
+    },
     registry::{data_dir, RegistryStore},
 };
 use serde_json::{json, Value};
@@ -40,12 +43,14 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "env_up",
-            "description": "Start a registered local environment (all services in dependsOn order) or a single service.",
+            "description": "Start a registered local environment (all services in dependsOn order) or a single service. Supports newPort or explicit port when the default port is occupied.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "id": { "type": "string", "description": "Environment ID from env_list or env_register" },
-                    "service": { "type": "string", "description": "Optional single service name" }
+                    "service": { "type": "string", "description": "Optional single service name" },
+                    "newPort": { "type": "boolean", "description": "Allocate a fresh unoccupied port (IPv4+IPv6 checked) when launching" },
+                    "port": { "type": "integer", "minimum": 1, "maximum": 65535, "description": "Explicit port override for this service" }
                 },
                 "required": ["id"]
             }
@@ -69,9 +74,22 @@ fn tool_definitions() -> Value {
                 "type": "object",
                 "properties": {
                     "id": { "type": "string" },
-                    "service": { "type": "string" }
+                    "service": { "type": "string" },
+                    "newPort": { "type": "boolean" },
+                    "port": { "type": "integer", "minimum": 1, "maximum": 65535 }
                 },
                 "required": ["id"]
+            }
+        },
+        {
+            "name": "env_stop_pid",
+            "description": "Stop a discovered external/background process tree by PID (from env_list externalPid or backgroundProcesses).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "pid": { "type": "integer", "minimum": 5 }
+                },
+                "required": ["pid"]
             }
         },
         {
@@ -149,7 +167,11 @@ fn call_tool(dir: &Path, name: &str, args: &Value) -> Result<Value, String> {
         "env_up" => {
             let id = args.get("id").and_then(Value::as_str).ok_or("缺少 id")?;
             let svc = args.get("service").and_then(Value::as_str);
-            start_env(dir, id, svc)
+            let opts = StartOptions {
+                new_port: args.get("newPort").and_then(Value::as_bool).unwrap_or(false),
+                port: args.get("port").and_then(Value::as_u64).and_then(|p| u16::try_from(p).ok()),
+            };
+            start_env(dir, id, svc, opts)
         }
         "env_down" => {
             let id = args.get("id").and_then(Value::as_str).ok_or("缺少 id")?;
@@ -159,8 +181,20 @@ fn call_tool(dir: &Path, name: &str, args: &Value) -> Result<Value, String> {
         "env_restart" => {
             let id = args.get("id").and_then(Value::as_str).ok_or("缺少 id")?;
             let svc = args.get("service").and_then(Value::as_str);
+            let opts = StartOptions {
+                new_port: args.get("newPort").and_then(Value::as_bool).unwrap_or(false),
+                port: args.get("port").and_then(Value::as_u64).and_then(|p| u16::try_from(p).ok()),
+            };
             let _ = stop_env(dir, id, svc);
-            start_env(dir, id, svc)
+            start_env(dir, id, svc, opts)
+        }
+        "env_stop_pid" => {
+            let pid = args
+                .get("pid")
+                .and_then(Value::as_u64)
+                .and_then(|p| u32::try_from(p).ok())
+                .ok_or("缺少有效的 pid")?;
+            stop_pid(pid)
         }
         "env_status" => {
             let id = args.get("id").and_then(Value::as_str).ok_or("缺少 id")?;

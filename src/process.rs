@@ -1,9 +1,14 @@
 use crate::{
     config::{load_config, ordered_services, substitute_port, strip_win_prefix, EnvConfig, ServiceSpec},
     registry::{data_dir, is_port_open, now_ms, RegisteredEnv, RegistryStore, ServiceLease},
+    win_proc::{
+        self, ancestors_of, match_workspace_processes, owners_for_port,
+        snapshot_processes_and_ports, ProcInfo,
+    },
 };
 use serde_json::{json, Value};
 use std::{
+    collections::HashSet,
     fs::{self, OpenOptions},
     io::{Read, Seek, SeekFrom},
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpStream},
@@ -11,6 +16,12 @@ use std::{
     process::{Command, Stdio},
     time::Duration,
 };
+
+#[derive(Clone, Copy, Debug, Default)]
+pub struct StartOptions {
+    pub new_port: bool,
+    pub port: Option<u16>,
+}
 
 #[cfg(target_os = "windows")]
 use std::os::windows::process::CommandExt;
@@ -99,30 +110,44 @@ fn redact_line(line: &str) -> String {
 }
 
 pub fn is_pid_alive(pid: u32) -> bool {
-    #[cfg(target_os = "windows")]
-    {
-        let mut cmd = Command::new("tasklist");
-        cmd.args(["/FI", &format!("PID eq {pid}"), "/FO", "CSV", "/NH"])
-            .creation_flags(CREATE_NO_WINDOW)
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null());
-        let Ok(out) = cmd.output() else {
-            return false;
-        };
-        let text = String::from_utf8_lossy(&out.stdout);
-        text.contains(&format!("\"{pid}\""))
+    win_proc::is_pid_alive(pid)
+}
+
+pub fn stop_pid(pid: u32) -> Result<Value, String> {
+    if pid <= 4 || pid == std::process::id() {
+        return Err(format!("拒绝停止受保护的系统或自身进程：{pid}"));
     }
-    #[cfg(not(target_os = "windows"))]
-    {
-        Command::new("kill")
-            .args(["-0", &pid.to_string()])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()
-            .is_ok_and(|s| s.success())
+    kill_process_tree(pid)?;
+    Ok(json!({ "ok": true, "pid": pid }))
+}
+
+fn substitute_port_override(input: &str, preferred: Option<u16>, active: Option<u16>) -> String {
+    if input.contains("${PORT}") {
+        return substitute_port(input, active);
     }
+    if let (Some(old_p), Some(new_p)) = (preferred, active) {
+        if old_p != new_p {
+            let needle = format!(":{old_p}");
+            let mut out = String::with_capacity(input.len());
+            let mut rest = input;
+            while let Some(pos) = rest.find(&needle) {
+                out.push_str(&rest[..pos]);
+                let after = &rest[pos + needle.len()..];
+                let boundary = after.is_empty()
+                    || matches!(after.as_bytes()[0], b'/' | b'?' | b'#' | b' ' | b'"' | b'\'' | b'&');
+                if boundary {
+                    out.push(':');
+                    out.push_str(&new_p.to_string());
+                } else {
+                    out.push_str(&needle);
+                }
+                rest = after;
+            }
+            out.push_str(rest);
+            return out;
+        }
+    }
+    input.to_string()
 }
 
 pub fn kill_process_tree(pid: u32) -> Result<(), String> {
@@ -259,24 +284,43 @@ fn start_service(
     env: &RegisteredEnv,
     workspace_dir: &Path,
     spec: &ServiceSpec,
-) -> Result<ServiceLease, String> {
+    opts: StartOptions,
+) -> Result<(ServiceLease, Option<String>), String> {
     if let Some(existing) = env.leases.get(&spec.name) {
         if existing.pid.is_some_and(is_pid_alive) {
-            return Ok(existing.clone());
+            return Ok((existing.clone(), None));
         }
     }
-    let port = store.allocate_port(&env.id, &spec.name, spec.port, spec.auto_port);
+    let port = if opts.port.is_some() {
+        Some(store.allocate_alternate_port(&env.id, &spec.name, spec.port, opts.port)?)
+    } else if opts.new_port {
+        Some(store.allocate_alternate_port(&env.id, &spec.name, spec.port, None)?)
+    } else {
+        store.allocate_port(&env.id, &spec.name, spec.port, spec.auto_port)
+    };
+    let warning = if port.is_some() && port != spec.port && !spec.cmd.contains("${PORT}") {
+        Some(format!(
+            "服务 {} 已分配新端口 :{}，但启动命令未包含 ${{PORT}}；若框架忽略 PORT 环境变量，请在 hd.yaml 中添加 --port ${{PORT}}",
+            spec.name,
+            port.unwrap()
+        ))
+    } else {
+        None
+    };
     let cmd_str = substitute_port(&spec.cmd, port);
     let url = spec
         .url
         .as_deref()
-        .map(|u| substitute_port(u, port))
+        .map(|u| substitute_port_override(u, spec.port, port))
         .or_else(|| {
             (spec.kind == crate::config::ServiceKind::Frontend)
                 .then(|| port.map(|p| format!("http://127.0.0.1:{p}")))
                 .flatten()
         });
-    let health = spec.health.as_deref().map(|h| substitute_port(h, port));
+    let health = spec
+        .health
+        .as_deref()
+        .map(|h| substitute_port_override(h, spec.port, port));
     let cwd = match &spec.cwd {
         Some(rel) if !rel.trim().is_empty() => workspace_dir.join(rel),
         _ => workspace_dir.to_path_buf(),
@@ -301,7 +345,8 @@ fn start_service(
     #[cfg(target_os = "windows")]
     let mut cmd = {
         let mut c = Command::new("cmd.exe");
-        c.args(["/C", &cmd_str]);
+        // /D skips AutoRun registry scripts; CREATE_NO_WINDOW keeps launch silent.
+        c.args(["/D", "/C", &cmd_str]);
         // Do not combine DETACHED_PROCESS with CREATE_NO_WINDOW: cmd.exe drops
         // inherited stdout/stderr handles when both flags are set.
         c.creation_flags(CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP);
@@ -329,32 +374,43 @@ fn start_service(
     let child = cmd
         .spawn()
         .map_err(|e| format!("启动服务 {} 失败：{e}", spec.name))?;
-    Ok(ServiceLease {
-        pid: Some(child.id()),
-        port,
-        url,
-        health,
-        started_at: Some(now_ms()),
-        log_path: Some(strip_win_prefix(&log_path)),
-        desired_running: true,
-    })
+    Ok((
+        ServiceLease {
+            pid: Some(child.id()),
+            port,
+            url,
+            health,
+            started_at: Some(now_ms()),
+            log_path: Some(strip_win_prefix(&log_path)),
+            desired_running: true,
+        },
+        warning,
+    ))
 }
 
 fn service_status_json(
     spec: &ServiceSpec,
     lease: Option<&ServiceLease>,
     allocated_port: Option<u16>,
-) -> Value {
+    procs: &[ProcInfo],
+    listening_ports: &HashSet<u16>,
+) -> (Value, Option<u32>) {
     let pid = lease.and_then(|l| l.pid);
     let alive = pid.is_some_and(is_pid_alive);
     let port = lease.and_then(|l| l.port).or(allocated_port).or(spec.port);
     let url = lease
         .and_then(|l| l.url.clone())
-        .or_else(|| spec.url.as_deref().map(|u| substitute_port(u, port)));
+        .or_else(|| spec.url.as_deref().map(|u| substitute_port_override(u, spec.port, port)));
     let health = lease
         .and_then(|l| l.health.clone())
-        .or_else(|| spec.health.as_deref().map(|h| substitute_port(h, port)));
-    let port_listening = port.is_some_and(is_port_open);
+        .or_else(|| spec.health.as_deref().map(|h| substitute_port_override(h, spec.port, port)));
+    let port_listening = port.is_some_and(|p| {
+        if !listening_ports.is_empty() {
+            listening_ports.contains(&p)
+        } else {
+            is_port_open(p)
+        }
+    });
 
     let state = if alive {
         match health.as_deref() {
@@ -389,11 +445,22 @@ fn service_status_json(
         "stopped"
     };
 
-    json!({
+    let owner = if matches!(state, "external" | "orphaned") {
+        port.and_then(|p| owners_for_port(procs, p).into_iter().next())
+    } else {
+        None
+    };
+    let external_pid = owner.map(|o| o.pid);
+    let external_cmd = owner
+        .and_then(|o| o.cmdline.as_deref().or(o.exe_path.as_deref()))
+        .map(redact);
+
+    let value = json!({
         "name": spec.name,
         "kind": spec.kind.as_str(),
         "cmd": spec.cmd,
         "port": port,
+        "preferredPort": spec.port,
         "autoPort": spec.auto_port,
         "url": url,
         "health": health,
@@ -402,15 +469,40 @@ fn service_status_json(
         "state": state,
         "startedAt": lease.and_then(|l| l.started_at),
         "hasLogs": lease.and_then(|l| l.log_path.as_deref()).is_some_and(|p| Path::new(p).is_file()),
-    })
+        "externalPid": external_pid,
+        "externalName": owner.map(|o| o.name.as_str()),
+        "externalCmd": external_cmd,
+        "externalCwd": owner.and_then(|o| o.cwd.as_deref()),
+        "externalStartedAt": owner.and_then(|o| o.started_at_ms),
+    });
+    (value, external_pid)
 }
 
 pub fn build_env_status(store: &RegistryStore, env: &RegisteredEnv) -> Value {
+    let (procs, listening_ports) = snapshot_processes_and_ports();
+    build_env_status_with_procs(store, env, &procs, &listening_ports)
+}
+
+pub fn build_env_status_with_procs(
+    store: &RegistryStore,
+    env: &RegisteredEnv,
+    procs: &[ProcInfo],
+    listening_ports: &HashSet<u16>,
+) -> Value {
     let cfg_path = Path::new(&env.config_path);
     let (cfg, config_error): (Option<EnvConfig>, Option<String>) = match load_config(cfg_path) {
         Ok((c, _)) => (Some(c), None),
         Err(e) => (None, Some(e)),
     };
+    let mut managed_pids = HashSet::new();
+    for lease in env.leases.values() {
+        if let Some(pid) = lease.pid {
+            if is_pid_alive(pid) {
+                managed_pids.insert(pid);
+            }
+        }
+    }
+    let mut attached_external_pids = HashSet::new();
     let services: Vec<Value> = match cfg {
         Some(ref c) => c
             .services
@@ -418,11 +510,40 @@ pub fn build_env_status(store: &RegistryStore, env: &RegisteredEnv) -> Value {
             .map(|spec| {
                 let lease = env.leases.get(&spec.name);
                 let allocated = store.ports.get(&format!("{}::{}", env.id, spec.name)).copied();
-                service_status_json(spec, lease, allocated)
+                let (v, ext_pid) = service_status_json(spec, lease, allocated, procs, listening_ports);
+                if let Some(p) = ext_pid {
+                    attached_external_pids.insert(p);
+                }
+                v
             })
             .collect(),
         None => vec![],
     };
+
+    let ext_ancestors = ancestors_of(procs, &attached_external_pids);
+    let bg_matches = match_workspace_processes(procs, Path::new(&env.workspace_dir), &managed_pids);
+    let background_processes: Vec<Value> = bg_matches
+        .into_iter()
+        .filter(|p| {
+            !attached_external_pids.contains(&p.pid)
+                && !(p.ports.is_empty() && ext_ancestors.contains(&p.pid))
+        })
+        .map(|p| {
+            let url = p
+                .ports
+                .first()
+                .map(|port| format!("http://localhost:{port}/"));
+            json!({
+                "pid": p.pid,
+                "name": p.name,
+                "ports": p.ports,
+                "url": url,
+                "cwd": p.cwd,
+                "cmd": p.cmdline.as_deref().or(p.exe_path.as_deref()).map(redact),
+                "startedAt": p.started_at_ms,
+            })
+        })
+        .collect();
 
     let running = services.iter().filter(|s| s["state"] == "running").count();
     let starting = services.iter().filter(|s| s["state"] == "starting").count();
@@ -458,21 +579,32 @@ pub fn build_env_status(store: &RegistryStore, env: &RegisteredEnv) -> Value {
         "state": overall,
         "runningCount": running,
         "externalCount": external,
+        "backgroundCount": background_processes.len(),
         "totalCount": services.len(),
         "services": services,
+        "backgroundProcesses": background_processes,
     })
 }
 
 pub fn list_all(dir: &Path) -> Value {
     let store = RegistryStore::load(dir);
+    let (procs, listening_ports) = snapshot_processes_and_ports();
     let envs: Vec<Value> = store
         .envs
         .values()
-        .map(|env| build_env_status(&store, env))
+        .map(|env| build_env_status_with_procs(&store, env, &procs, &listening_ports))
         .collect();
     let running_services: usize = envs
         .iter()
         .map(|e| e["runningCount"].as_u64().unwrap_or(0) as usize)
+        .sum();
+    let external_services: usize = envs
+        .iter()
+        .map(|e| e["externalCount"].as_u64().unwrap_or(0) as usize)
+        .sum();
+    let background_processes: usize = envs
+        .iter()
+        .map(|e| e["backgroundCount"].as_u64().unwrap_or(0) as usize)
         .sum();
     let total_services: usize = envs
         .iter()
@@ -483,13 +615,20 @@ pub fn list_all(dir: &Path) -> Value {
         "summary": {
             "envCount": envs.len(),
             "runningServices": running_services,
+            "externalServices": external_services,
+            "backgroundProcesses": background_processes,
             "totalServices": total_services,
         },
         "dataDir": strip_win_prefix(dir),
     })
 }
 
-pub fn start_env(dir: &Path, id: &str, only_service: Option<&str>) -> Result<Value, String> {
+pub fn start_env(
+    dir: &Path,
+    id: &str,
+    only_service: Option<&str>,
+    opts: StartOptions,
+) -> Result<Value, String> {
     let mut store = RegistryStore::load(dir);
     let env = store
         .envs
@@ -499,6 +638,7 @@ pub fn start_env(dir: &Path, id: &str, only_service: Option<&str>) -> Result<Val
     let (cfg, workspace_dir) = load_config(Path::new(&env.config_path))?;
     let order = ordered_services(&cfg.services)?;
     let mut updated = env.clone();
+    let mut warnings: Vec<String> = Vec::new();
     for idx in order {
         let spec = &cfg.services[idx];
         if let Some(target) = only_service {
@@ -506,7 +646,20 @@ pub fn start_env(dir: &Path, id: &str, only_service: Option<&str>) -> Result<Val
                 continue;
             }
         }
-        let lease = start_service(&mut store, &updated, &workspace_dir, spec)?;
+        let svc_opts = if only_service.is_some() {
+            opts
+        } else if opts.new_port && spec.port.is_some_and(is_port_open) {
+            StartOptions {
+                new_port: true,
+                port: None,
+            }
+        } else {
+            StartOptions::default()
+        };
+        let (lease, warn) = start_service(&mut store, &updated, &workspace_dir, spec, svc_opts)?;
+        if let Some(w) = warn {
+            warnings.push(w);
+        }
         updated.leases.insert(spec.name.clone(), lease);
     }
     if let Some(target) = only_service {
@@ -517,7 +670,11 @@ pub fn start_env(dir: &Path, id: &str, only_service: Option<&str>) -> Result<Val
     updated.updated_at = now_ms();
     store.envs.insert(id.to_string(), updated.clone());
     store.save(dir)?;
-    Ok(build_env_status(&store, &updated))
+    let mut status = build_env_status(&store, &updated);
+    if !warnings.is_empty() {
+        status["warnings"] = json!(warnings);
+    }
+    Ok(status)
 }
 
 pub fn stop_env(dir: &Path, id: &str, only_service: Option<&str>) -> Result<Value, String> {
@@ -678,7 +835,7 @@ mod tests {
         let mut store = RegistryStore::default();
         let env = store.upsert_env(&cfg_file, &ws, &cfg);
         store.save(&dir).unwrap();
-        let started = start_env(&dir, &env.id, Some("echoer")).unwrap();
+        let started = start_env(&dir, &env.id, Some("echoer"), StartOptions::default()).unwrap();
         assert_eq!(started["services"][0]["name"], "echoer");
         std::thread::sleep(Duration::from_millis(700));
         let store2 = RegistryStore::load(&dir);
@@ -711,6 +868,8 @@ mod tests {
                     let _ = stream.write_all(
                         b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
                     );
+                    let _ = stream.flush();
+                    let _ = stream.shutdown(std::net::Shutdown::Write);
                 }
             }
         });
@@ -746,5 +905,21 @@ mod tests {
         assert_eq!(status["externalCount"], 1);
         drop(listener);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rewrites_hardcoded_port_in_url_on_override() {
+        assert_eq!(
+            substitute_port_override("http://localhost:4810/", Some(4810), Some(4811)),
+            "http://localhost:4811/"
+        );
+        assert_eq!(
+            substitute_port_override("http://localhost:48100/", Some(4810), Some(4811)),
+            "http://localhost:48100/"
+        );
+        assert_eq!(
+            substitute_port_override("http://localhost:${PORT}/", Some(4810), Some(4811)),
+            "http://localhost:4811/"
+        );
     }
 }
