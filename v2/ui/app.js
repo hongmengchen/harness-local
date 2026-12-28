@@ -200,11 +200,19 @@
                 onClick: () => invoke('openUrl', { url: svc.url }).catch(e => setNotice('error', String(e))),
               }, svc.url),
               svc.upstream && el('span', { class: 'upstream-hint', title: `上游：${svc.upstream}` }, `→ ${shortHost(svc.upstream)}`),
+              svc.occupiedBy && el('span', { class: 'ext-cmd' }, `端口正由 ${svc.occupiedBy} 使用`),
               occupied && svc.externalCmd && el('span', { class: 'ext-cmd', title: extTip }, svc.externalCmd)
             ),
             el('div', { class: 'svc-actions' },
               active
                 ? el('button', { class: 'btn sm danger', disabled: state.busy, onClick: () => runAction(`停止 ${svc.name}`, 'stop', { id: env.id, service: svc.name }) }, '停止')
+                : svc.occupiedBy
+                  ? el('button', {
+                      class: 'btn sm',
+                      disabled: state.busy,
+                      title: `默认端口 :${svc.port} 正由 ${svc.occupiedBy} 使用，点击换端口启动`,
+                      onClick: () => runAction(`换端口启动 ${svc.name}`, 'start', { id: env.id, service: svc.name, newPort: true }),
+                    }, '换端口启动')
                 : isWorkspace
                   ? el('button', {
                       class: 'btn sm primary',

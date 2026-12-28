@@ -473,6 +473,7 @@ fn service_status_json(
     workspace_dir: &Path,
     procs: &[ProcInfo],
     listening_ports: &HashSet<u16>,
+    sibling_port_owners: &BTreeMap<u16, String>,
 ) -> (Value, Option<u32>) {
     let pid = lease.and_then(|l| l.pid);
     let alive = pid.is_some_and(is_pid_alive);
@@ -498,6 +499,13 @@ fn service_status_json(
     let preliminary_owner = port.and_then(|p| owners_for_port(procs, p).into_iter().next());
     let owner_is_workspace =
         preliminary_owner.is_some_and(|o| process_belongs_to_workspace(o, workspace_dir));
+    let occupied_by = if !alive {
+        port.and_then(|p| sibling_port_owners.get(&p))
+            .filter(|name| name.as_str() != spec.name)
+            .cloned()
+    } else {
+        None
+    };
 
     let state = if alive {
         match health.as_deref() {
@@ -520,6 +528,8 @@ fn service_status_json(
             }
             _ => "running",
         }
+    } else if occupied_by.is_some() {
+        "stopped"
     } else if lease.is_some_and(|l| l.desired_running) {
         if port_listening {
             if owner_is_workspace {
@@ -562,6 +572,7 @@ fn service_status_json(
         "target": target,
         "upstream": upstream,
         "adopted": alive && lease.is_some_and(|l| l.adopted),
+        "occupiedBy": occupied_by,
         "dependsOn": spec.depends_on,
         "pid": if alive { pid } else { None },
         "state": state,
@@ -572,7 +583,7 @@ fn service_status_json(
         "externalCmd": external_cmd,
         "externalCwd": owner.and_then(|o| o.cwd.as_deref()),
         "externalStartedAt": owner.and_then(|o| o.started_at_ms),
-        "ownerIsWorkspace": owner_is_workspace,
+        "ownerIsWorkspace": owner_is_workspace && occupied_by.is_none(),
     });
     (value, external_pid)
 }
@@ -594,10 +605,14 @@ pub fn build_env_status_with_procs(
         Err(e) => (None, Some(e)),
     };
     let mut managed_pids = HashSet::new();
-    for lease in env.leases.values() {
+    let mut sibling_port_owners: BTreeMap<u16, String> = BTreeMap::new();
+    for (svc_name, lease) in &env.leases {
         if let Some(pid) = lease.pid {
             if is_pid_alive(pid) {
                 managed_pids.insert(pid);
+                if let Some(port) = lease.port {
+                    sibling_port_owners.insert(port, svc_name.clone());
+                }
             }
         }
     }
@@ -610,8 +625,15 @@ pub fn build_env_status_with_procs(
             .map(|spec| {
                 let lease = env.leases.get(&spec.name);
                 let allocated = store.ports.get(&format!("{}::{}", env.id, spec.name)).copied();
-                let (v, ext_pid) =
-                    service_status_json(spec, lease, allocated, workspace_path, procs, listening_ports);
+                let (v, ext_pid) = service_status_json(
+                    spec,
+                    lease,
+                    allocated,
+                    workspace_path,
+                    procs,
+                    listening_ports,
+                    &sibling_port_owners,
+                );
                 if let Some(p) = ext_pid {
                     attached_external_pids.insert(p);
                 }
@@ -621,7 +643,9 @@ pub fn build_env_status_with_procs(
         None => vec![],
     };
 
-    let ext_ancestors = ancestors_of(procs, &attached_external_pids);
+    let mut wrapper_seeds = attached_external_pids.clone();
+    wrapper_seeds.extend(&managed_pids);
+    let ext_ancestors = ancestors_of(procs, &wrapper_seeds);
     let bg_matches = match_workspace_processes(procs, workspace_path, &managed_pids);
     let background_processes: Vec<Value> = bg_matches
         .into_iter()
@@ -1170,9 +1194,18 @@ mod tests {
             ports: vec![4810],
             started_at_ms: Some(1),
         }];
-        let (val_ws, _) = service_status_json(&spec, None, None, ws, &same_ws, &ports);
+        let (val_ws, _) =
+            service_status_json(&spec, None, None, ws, &same_ws, &ports, &BTreeMap::new());
         assert_eq!(val_ws["state"], "workspace");
         assert_eq!(val_ws["ownerIsWorkspace"], true);
+
+        let mut sibling = BTreeMap::new();
+        sibling.insert(4810, "app-canary".to_string());
+        let (val_sibling, _) =
+            service_status_json(&spec, None, None, ws, &same_ws, &ports, &sibling);
+        assert_eq!(val_sibling["state"], "stopped");
+        assert_eq!(val_sibling["occupiedBy"], "app-canary");
+        assert_eq!(val_sibling["externalPid"], Value::Null);
 
         let other_ws = vec![ProcInfo {
             pid: 600,
@@ -1184,7 +1217,8 @@ mod tests {
             ports: vec![4810],
             started_at_ms: Some(1),
         }];
-        let (val_ext, _) = service_status_json(&spec, None, None, ws, &other_ws, &ports);
+        let (val_ext, _) =
+            service_status_json(&spec, None, None, ws, &other_ws, &ports, &BTreeMap::new());
         assert_eq!(val_ext["state"], "external");
         assert_eq!(val_ext["ownerIsWorkspace"], false);
     }
