@@ -9,6 +9,7 @@
   --accent: light-dark(#4f46e5, #a5a0ff);
   --tint: light-dark(#eef0ff, #2f2c4a);
   --ok: light-dark(#157056, #6fd6b4);
+  --teal: light-dark(#0f766e, #5eead4);
   --gold: light-dark(#99600f, #f0be73);
   --warn: light-dark(#b03527, #ff9f94);
   font: 13px/1.5 'Segoe UI Variable Text', 'Segoe UI', 'Microsoft YaHei UI', sans-serif;
@@ -50,6 +51,7 @@ button:focus-visible, input:focus-visible { outline: 2px solid var(--accent); ou
   white-space: nowrap;
 }
 .summary-pill.ok { color: var(--ok); background: color-mix(in srgb, var(--ok) 14%, transparent); }
+.summary-pill.teal { color: var(--teal); background: color-mix(in srgb, var(--teal) 14%, transparent); }
 .summary-pill.warn { color: var(--gold); background: color-mix(in srgb, var(--gold) 14%, transparent); }
 .actions { display: flex; align-items: center; gap: 6px; flex: none; }
 
@@ -177,12 +179,14 @@ button:focus-visible, input:focus-visible { outline: 2px solid var(--accent); ou
 }
 .svc-state { display: inline-flex; align-items: center; gap: 6px; white-space: nowrap; font-size: 11.5px; color: var(--muted); }
 .svc-state.running { color: var(--ok); }
+.svc-state.workspace { color: var(--teal); }
 .svc-state.starting { color: var(--accent); }
 .svc-state.unhealthy, .svc-state.orphaned, .svc-state.external, .svc-state.partial, .svc-state.issue { color: var(--gold); }
 .svc-state.crashed, .svc-state.error { color: var(--warn); }
 
 .dot { width: 7px; height: 7px; border-radius: 50%; flex: none; background: transparent; border: 1.5px solid var(--muted); }
 .dot.running { background: var(--ok); border-color: var(--ok); }
+.dot.workspace { background: var(--teal); border-color: var(--teal); }
 .dot.starting { background: var(--accent); border-color: var(--accent); }
 .dot.unhealthy, .dot.orphaned, .dot.external, .dot.partial, .dot.issue { background: var(--gold); border-color: var(--gold); }
 .dot.crashed, .dot.error { background: var(--warn); border-color: var(--warn); }
@@ -194,6 +198,26 @@ button:focus-visible, input:focus-visible { outline: 2px solid var(--accent); ou
   background: var(--raised);
   color: var(--muted);
   font: 10.5px/1.4 Consolas, 'Cascadia Mono', monospace;
+  white-space: nowrap;
+  flex: none;
+}
+.target-tag {
+  padding: 1px 6px;
+  border-radius: 4px;
+  font-size: 10.5px;
+  font-weight: 500;
+  white-space: nowrap;
+  flex: none;
+  background: var(--raised);
+  color: var(--muted);
+}
+.target-tag.local { color: var(--ok); background: color-mix(in srgb, var(--ok) 14%, transparent); }
+.target-tag.canary { color: var(--gold); background: color-mix(in srgb, var(--gold) 14%, transparent); }
+.target-tag.staging, .target-tag.remote { color: var(--accent); background: color-mix(in srgb, var(--accent) 14%, transparent); }
+.target-tag.prod { color: var(--warn); background: color-mix(in srgb, var(--warn) 14%, transparent); }
+.upstream-hint {
+  color: var(--muted);
+  font: 11px/1.4 Consolas, 'Cascadia Mono', monospace;
   white-space: nowrap;
   flex: none;
 }

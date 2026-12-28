@@ -39,6 +39,12 @@ pub struct ServiceLease {
     pub log_path: Option<String>,
     #[serde(default)]
     pub desired_running: bool,
+    #[serde(default)]
+    pub adopted: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub upstream: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]

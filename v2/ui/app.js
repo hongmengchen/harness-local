@@ -12,8 +12,10 @@
   }
 
   const KIND_LABELS = { frontend: '前端', backend: '后端', db: '数据库', worker: '任务', other: '服务' }
+  const TARGET_LABELS = { local: '本地', canary: '灰度', staging: '预发', prod: '线上', remote: '远端' }
   const STATE_LABELS = {
     running: '运行中',
+    workspace: '本区运行',
     starting: '启动中',
     unhealthy: '不健康',
     crashed: '已崩溃',
@@ -23,6 +25,16 @@
     issue: '待处理',
     error: '配置异常',
     stopped: '已停止',
+  }
+
+  function shortHost(url) {
+    if (!url) return ''
+    try {
+      const u = new URL(url)
+      return u.host
+    } catch {
+      return url
+    }
   }
 
   function el(tag, attrs, ...children) {
@@ -128,8 +140,10 @@
 
   function renderEnvCard(env) {
     const allRunning = env.totalCount > 0 && env.runningCount === env.totalCount
-    const headerSummary = `${STATE_LABELS[env.state] || env.state} · ${env.runningCount}/${env.totalCount}` +
-      ((env.externalCount || 0) > 0 ? ` · ${env.externalCount} 外部` : '')
+    const headerParts = [`${STATE_LABELS[env.state] || env.state} · ${env.runningCount}/${env.totalCount}`]
+    if ((env.workspaceCount || 0) > 0) headerParts.push(`${env.workspaceCount} 本区`)
+    if ((env.externalCount || 0) > 0) headerParts.push(`${env.externalCount} 外部`)
+    const headerSummary = headerParts.join(' · ')
     const bgProcs = env.backgroundProcesses || []
     return el('div', { class: 'env-card', key: env.id },
       el('div', { class: 'env-head' },
@@ -152,20 +166,29 @@
       env.configError && el('div', { class: 'notice error', style: 'margin: 10px 14px;' }, env.configError),
       el('div', { class: 'service-list' },
         (env.services || []).map(svc => {
-          const occupied = svc.state === 'external' || svc.state === 'orphaned'
+          const isWorkspace = svc.state === 'workspace'
+          const isExternal = svc.state === 'external' || svc.state === 'orphaned'
+          const occupied = isWorkspace || isExternal
           const active = svc.state === 'running' || svc.state === 'starting' || svc.state === 'unhealthy'
+          const targetKey = svc.target ? String(svc.target).toLowerCase() : ''
+          const targetLabel = targetKey ? (TARGET_LABELS[targetKey] || svc.target) : ''
           const extTip = [
             svc.externalPid ? `PID ${svc.externalPid}` : '',
             svc.externalName || '',
             svc.externalCwd ? `目录：${svc.externalCwd}` : '',
             svc.externalCmd ? `命令：${svc.externalCmd}` : '',
+            svc.upstream ? `上游：${svc.upstream}` : '',
           ].filter(Boolean).join('\n')
           return el('div', { class: 'service-row' },
             el('div', { class: 'svc-name' },
               el('span', { class: 'dot ' + svc.state, 'aria-hidden': 'true' }),
               el('strong', { title: svc.cmd }, svc.name),
               occupied && svc.externalPid && el('span', { class: 'pid-tag', title: extTip }, `PID ${svc.externalPid}`),
-              !occupied && svc.pid && el('span', { class: 'pid-tag', title: `托管进程 PID ${svc.pid}` }, `PID ${svc.pid}`)
+              !occupied && svc.pid && el('span', { class: 'pid-tag', title: svc.adopted ? `已纳管 PID ${svc.pid}` : `托管进程 PID ${svc.pid}` }, `PID ${svc.pid}`),
+              targetLabel && el('span', {
+                class: 'target-tag ' + (TARGET_LABELS[targetKey] ? targetKey : 'remote'),
+                title: svc.upstream ? `上游：${svc.upstream}` : `环境：${targetLabel}`,
+              }, targetLabel)
             ),
             el('span', { class: 'kind-tag' }, KIND_LABELS[svc.kind] || svc.kind),
             el('span', { class: 'svc-state ' + svc.state, title: extTip || undefined }, STATE_LABELS[svc.state] || svc.state),
@@ -176,25 +199,39 @@
                 title: '在浏览器打开 ' + svc.url,
                 onClick: () => invoke('openUrl', { url: svc.url }).catch(e => setNotice('error', String(e))),
               }, svc.url),
+              svc.upstream && el('span', { class: 'upstream-hint', title: `上游：${svc.upstream}` }, `→ ${shortHost(svc.upstream)}`),
               occupied && svc.externalCmd && el('span', { class: 'ext-cmd', title: extTip }, svc.externalCmd)
             ),
             el('div', { class: 'svc-actions' },
               active
                 ? el('button', { class: 'btn sm danger', disabled: state.busy, onClick: () => runAction(`停止 ${svc.name}`, 'stop', { id: env.id, service: svc.name }) }, '停止')
-                : occupied
+                : isWorkspace
                   ? el('button', {
                       class: 'btn sm primary',
                       disabled: state.busy,
-                      title: `端口 :${svc.port} 已被占用，点击自动分配空闲端口启动`,
-                      onClick: () => runAction(`换端口启动 ${svc.name}`, 'start', { id: env.id, service: svc.name, newPort: true }),
-                    }, '换端口启动')
-                  : el('button', { class: 'btn sm', disabled: state.busy, onClick: () => runAction(`启动 ${svc.name}`, 'start', { id: env.id, service: svc.name }) }, '启动'),
+                      title: `将本工作区已运行的 PID ${svc.externalPid || ''} 纳管为受控服务`,
+                      onClick: () => runAction(`纳管 ${svc.name}`, 'adopt', { id: env.id, service: svc.name, pid: svc.externalPid, port: svc.port }),
+                    }, '纳管')
+                  : isExternal
+                    ? el('button', {
+                        class: 'btn sm primary',
+                        disabled: state.busy,
+                        title: `端口 :${svc.port} 已被外部占用，点击自动分配空闲端口启动`,
+                        onClick: () => runAction(`换端口启动 ${svc.name}`, 'start', { id: env.id, service: svc.name, newPort: true }),
+                      }, '换端口启动')
+                    : el('button', { class: 'btn sm', disabled: state.busy, onClick: () => runAction(`启动 ${svc.name}`, 'start', { id: env.id, service: svc.name }) }, '启动'),
               occupied && svc.externalPid && el('button', {
                 class: 'btn ghost sm danger',
                 disabled: state.busy,
-                title: `停止占用端口的外部进程 PID ${svc.externalPid}`,
+                title: `停止进程 PID ${svc.externalPid}`,
                 onClick: () => stopExternalProcess(svc.name, svc.externalPid),
-              }, '停外部'),
+              }, isWorkspace ? '停止' : '停外部'),
+              isWorkspace && el('button', {
+                class: 'btn ghost sm',
+                disabled: state.busy,
+                title: `另起一个空闲端口启动 ${svc.name}`,
+                onClick: () => runAction(`换端口启动 ${svc.name}`, 'start', { id: env.id, service: svc.name, newPort: true }),
+              }, '换端口'),
               el('button', { class: 'btn ghost sm', disabled: state.busy, onClick: () => runAction(`重启 ${svc.name}`, 'restart', { id: env.id, service: svc.name }) }, '重启'),
               el('button', { class: 'btn ghost sm', onClick: () => openLogs(env, svc) }, '日志')
             )
@@ -253,6 +290,8 @@
           el('span', { class: 'summary-pill' }, `${summary.envCount || 0} 个工作区`),
           el('span', { class: 'summary-pill ' + ((summary.runningServices || 0) > 0 ? 'ok' : '') },
             `${summary.runningServices || 0} / ${summary.totalServices || 0} 运行中`),
+          (summary.workspaceServices || 0) > 0 && el('span', { class: 'summary-pill teal' },
+            `${summary.workspaceServices} 本区运行`),
           (summary.externalServices || 0) > 0 && el('span', { class: 'summary-pill warn' },
             `${summary.externalServices} 外部占用`),
           (summary.backgroundProcesses || 0) > 0 && el('span', { class: 'summary-pill' },

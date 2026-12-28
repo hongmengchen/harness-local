@@ -7,8 +7,8 @@ mod win_proc;
 
 use config::{load_config, resolve_config_path, strip_win_prefix};
 use process::{
-    build_env_status, cleanup_stale_leases, list_all, read_log_tail, start_env, stop_env, stop_pid,
-    StartOptions,
+    adopt_service, build_env_status, cleanup_stale_leases, list_all, read_log_tail, start_env,
+    stop_env, stop_pid, StartOptions,
 };
 use registry::{data_dir, RegistryStore};
 use serde_json::{json, Value};
@@ -99,6 +99,12 @@ fn run_cli(cmd: &str, args: &[String]) -> Result<Value, String> {
             let _ = stop_env(&dir, id, svc);
             start_env(&dir, id, svc, opts)
         }
+        "adopt" => {
+            let id = args.first().ok_or("用法：harness-local adopt <envId> <service> [--pid <pid>] [--port <p>] [--target <t>] [--upstream <url>]")?;
+            let svc = args.get(1).ok_or("缺少 service 名称")?;
+            let (pid, port, target, upstream) = parse_adopt_args(&args[2..])?;
+            adopt_service(&dir, id, svc, pid, port, target, upstream)
+        }
         "stop-pid" => {
             let pid = args
                 .first()
@@ -155,12 +161,71 @@ fn parse_start_args(args: &[String]) -> Result<(Option<&str>, StartOptions), Str
                 opts.port = Some(p);
                 i += 1;
             }
+            "--target" => {
+                let t = args.get(i + 1).ok_or("--target 需要参数")?;
+                opts.target = Some(t.clone());
+                i += 1;
+            }
+            "--upstream" => {
+                let u = args.get(i + 1).ok_or("--upstream 需要 URL")?;
+                opts.upstream = Some(u.clone());
+                i += 1;
+            }
+            "--env" => {
+                let pair = args.get(i + 1).ok_or("--env 需要 KEY=VALUE")?;
+                let (k, v) = pair
+                    .split_once('=')
+                    .ok_or("--env 参数格式应为 KEY=VALUE")?;
+                opts.env.insert(k.to_string(), v.to_string());
+                i += 1;
+            }
             other if svc.is_none() && !other.starts_with('-') => svc = Some(other),
             other => return Err(format!("未知参数：{other}")),
         }
         i += 1;
     }
     Ok((svc, opts))
+}
+
+fn parse_adopt_args(
+    args: &[String],
+) -> Result<(Option<u32>, Option<u16>, Option<String>, Option<String>), String> {
+    let mut pid = None;
+    let mut port = None;
+    let mut target = None;
+    let mut upstream = None;
+    let mut i = 0usize;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--pid" => {
+                pid = Some(
+                    args.get(i + 1)
+                        .and_then(|s| s.parse::<u32>().ok())
+                        .ok_or("--pid 需要正整数")?,
+                );
+                i += 1;
+            }
+            "--port" => {
+                port = Some(
+                    args.get(i + 1)
+                        .and_then(|s| s.parse::<u16>().ok())
+                        .ok_or("--port 需要 1-65535 的整数")?,
+                );
+                i += 1;
+            }
+            "--target" => {
+                target = Some(args.get(i + 1).ok_or("--target 需要参数")?.clone());
+                i += 1;
+            }
+            "--upstream" => {
+                upstream = Some(args.get(i + 1).ok_or("--upstream 需要 URL")?.clone());
+                i += 1;
+            }
+            other => return Err(format!("未知参数：{other}")),
+        }
+        i += 1;
+    }
+    Ok((pid, port, target, upstream))
 }
 
 fn usage() -> String {
@@ -171,9 +236,10 @@ fn usage() -> String {
        harness-local [--json] list                      查看本机所有已登记环境与服务状态\n\
        harness-local [--json] register <hd.yaml|dir>    登记或刷新工作区环境\n\
        harness-local [--json] validate <hd.yaml|dir>    校验环境配置\n\
-       harness-local [--json] up <envId> [service] [--new-port|--port <p>]  启动整个环境或单个服务\n\
+       harness-local [--json] up <envId> [service] [--new-port|--port <p>] [--target <t>] [--upstream <url>] [--env K=V]\n\
        harness-local [--json] down <envId> [service]    停止整个环境或单个服务\n\
-       harness-local [--json] restart <envId> [service] [--new-port|--port <p>] 重启整个环境或单个服务\n\
+       harness-local [--json] restart <envId> [service] [--new-port|--port <p>] [--target <t>] [--upstream <url>] [--env K=V]\n\
+       harness-local [--json] adopt <envId> <service> [--pid <pid>] [--port <p>] [--target <t>] [--upstream <url>]\n\
        harness-local [--json] stop-pid <pid>            停止指定外部/后台进程树\n\
        harness-local [--json] status <envId>            查看单个环境实时状态\n\
        harness-local [--json] logs <envId> <service> [n] 查看脱敏日志尾部\n\

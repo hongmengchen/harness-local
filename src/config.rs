@@ -64,6 +64,12 @@ pub struct ServiceSpec {
     pub url: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub health: Option<String>,
+    /// Optional target environment label: local, canary, staging, prod, or remote.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target: Option<String>,
+    /// Optional upstream backend/proxy URL this service talks to.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub upstream: Option<String>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub env: BTreeMap<String, String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -332,6 +338,8 @@ services:
                     port_env: None,
                     url: None,
                     health: None,
+                    target: None,
+                    upstream: None,
                     env: BTreeMap::new(),
                     depends_on: vec!["b".into()],
                 },
@@ -345,6 +353,8 @@ services:
                     port_env: None,
                     url: None,
                     health: None,
+                    target: None,
+                    upstream: None,
                     env: BTreeMap::new(),
                     depends_on: vec!["a".into()],
                 },
@@ -368,6 +378,8 @@ services:
                 port_env: None,
                 url: None,
                 health: None,
+                target: None,
+                upstream: None,
                 env: BTreeMap::new(),
                 depends_on: vec![],
             }],

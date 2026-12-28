@@ -1,14 +1,33 @@
 use crate::{
     config::{load_config, resolve_config_path, strip_win_prefix},
     process::{
-        build_env_status, cleanup_stale_leases, list_all, read_log_tail, start_env, stop_env,
-        stop_pid, StartOptions,
+        adopt_service, build_env_status, cleanup_stale_leases, list_all, read_log_tail, start_env,
+        stop_env, stop_pid, StartOptions,
     },
     registry::{data_dir, RegistryStore},
 };
 use serde_json::{json, Value};
+use std::collections::BTreeMap;
 use std::io::{self, BufRead, Write};
 use std::path::Path;
+
+fn parse_start_opts(args: &Value) -> StartOptions {
+    let mut env_map = BTreeMap::new();
+    if let Some(m) = args.get("env").and_then(Value::as_object) {
+        for (k, v) in m {
+            if let Some(s) = v.as_str() {
+                env_map.insert(k.clone(), s.to_string());
+            }
+        }
+    }
+    StartOptions {
+        new_port: args.get("newPort").and_then(Value::as_bool).unwrap_or(false),
+        port: args.get("port").and_then(Value::as_u64).and_then(|p| u16::try_from(p).ok()),
+        target: args.get("target").and_then(Value::as_str).map(String::from),
+        upstream: args.get("upstream").and_then(Value::as_str).map(String::from),
+        env: env_map,
+    }
+}
 
 const PROTOCOL_VERSION: &str = "2024-11-05";
 
@@ -43,14 +62,17 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "env_up",
-            "description": "Start a registered local environment (all services in dependsOn order) or a single service. Supports newPort or explicit port when the default port is occupied.",
+            "description": "Start a registered local environment (all services in dependsOn order) or a single service. Supports newPort/port, target (local/canary/staging/prod/remote), upstream URL, and runtime env overrides.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "id": { "type": "string", "description": "Environment ID from env_list or env_register" },
                     "service": { "type": "string", "description": "Optional single service name" },
                     "newPort": { "type": "boolean", "description": "Allocate a fresh unoccupied port (IPv4+IPv6 checked) when launching" },
-                    "port": { "type": "integer", "minimum": 1, "maximum": 65535, "description": "Explicit port override for this service" }
+                    "port": { "type": "integer", "minimum": 1, "maximum": 65535, "description": "Explicit port override for this service" },
+                    "target": { "type": "string", "description": "Environment target label: local, canary, staging, prod, or remote" },
+                    "upstream": { "type": "string", "description": "Upstream backend/proxy URL this service talks to" },
+                    "env": { "type": "object", "additionalProperties": { "type": "string" }, "description": "Runtime environment variable overrides (not persisted in registry)" }
                 },
                 "required": ["id"]
             }
@@ -76,9 +98,28 @@ fn tool_definitions() -> Value {
                     "id": { "type": "string" },
                     "service": { "type": "string" },
                     "newPort": { "type": "boolean" },
-                    "port": { "type": "integer", "minimum": 1, "maximum": 65535 }
+                    "port": { "type": "integer", "minimum": 1, "maximum": 65535 },
+                    "target": { "type": "string" },
+                    "upstream": { "type": "string" },
+                    "env": { "type": "object", "additionalProperties": { "type": "string" } }
                 },
                 "required": ["id"]
+            }
+        },
+        {
+            "name": "env_adopt",
+            "description": "Adopt an already-running workspace process into a registered service lease without restarting it, optionally recording target (local/canary/staging/prod/remote) and upstream URL.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "id": { "type": "string" },
+                    "service": { "type": "string" },
+                    "pid": { "type": "integer", "minimum": 5 },
+                    "port": { "type": "integer", "minimum": 1, "maximum": 65535 },
+                    "target": { "type": "string" },
+                    "upstream": { "type": "string" }
+                },
+                "required": ["id", "service"]
             }
         },
         {
@@ -167,11 +208,7 @@ fn call_tool(dir: &Path, name: &str, args: &Value) -> Result<Value, String> {
         "env_up" => {
             let id = args.get("id").and_then(Value::as_str).ok_or("缺少 id")?;
             let svc = args.get("service").and_then(Value::as_str);
-            let opts = StartOptions {
-                new_port: args.get("newPort").and_then(Value::as_bool).unwrap_or(false),
-                port: args.get("port").and_then(Value::as_u64).and_then(|p| u16::try_from(p).ok()),
-            };
-            start_env(dir, id, svc, opts)
+            start_env(dir, id, svc, parse_start_opts(args))
         }
         "env_down" => {
             let id = args.get("id").and_then(Value::as_str).ok_or("缺少 id")?;
@@ -181,12 +218,18 @@ fn call_tool(dir: &Path, name: &str, args: &Value) -> Result<Value, String> {
         "env_restart" => {
             let id = args.get("id").and_then(Value::as_str).ok_or("缺少 id")?;
             let svc = args.get("service").and_then(Value::as_str);
-            let opts = StartOptions {
-                new_port: args.get("newPort").and_then(Value::as_bool).unwrap_or(false),
-                port: args.get("port").and_then(Value::as_u64).and_then(|p| u16::try_from(p).ok()),
-            };
+            let opts = parse_start_opts(args);
             let _ = stop_env(dir, id, svc);
             start_env(dir, id, svc, opts)
+        }
+        "env_adopt" => {
+            let id = args.get("id").and_then(Value::as_str).ok_or("缺少 id")?;
+            let svc = args.get("service").and_then(Value::as_str).ok_or("缺少 service")?;
+            let pid = args.get("pid").and_then(Value::as_u64).and_then(|p| u32::try_from(p).ok());
+            let port = args.get("port").and_then(Value::as_u64).and_then(|p| u16::try_from(p).ok());
+            let target = args.get("target").and_then(Value::as_str).map(String::from);
+            let upstream = args.get("upstream").and_then(Value::as_str).map(String::from);
+            adopt_service(dir, id, svc, pid, port, target, upstream)
         }
         "env_stop_pid" => {
             let pid = args

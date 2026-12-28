@@ -161,6 +161,24 @@ pub fn match_workspace_processes<'a>(
     matched
 }
 
+/// Returns true if a running process's working directory or command line belongs to `workspace_dir`.
+pub fn process_belongs_to_workspace(p: &ProcInfo, workspace_dir: &Path) -> bool {
+    let ws_norm = norm_path(&workspace_dir.to_string_lossy());
+    if ws_norm.is_empty() {
+        return false;
+    }
+    let ws_prefix = format!("{ws_norm}/");
+    let cwd_match = p.cwd.as_deref().is_some_and(|c| {
+        let cn = norm_path(c);
+        cn == ws_norm || cn.starts_with(&ws_prefix)
+    });
+    if cwd_match {
+        return true;
+    }
+    let cmd_norm = p.cmdline.as_deref().map(norm_path).unwrap_or_default();
+    cmd_references_workspace(&cmd_norm, &ws_norm)
+}
+
 pub fn owners_for_port(procs: &[ProcInfo], port: u16) -> Vec<&ProcInfo> {
     procs
         .iter()

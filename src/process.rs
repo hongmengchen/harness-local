@@ -3,12 +3,12 @@ use crate::{
     registry::{data_dir, is_port_open, now_ms, RegisteredEnv, RegistryStore, ServiceLease},
     win_proc::{
         self, ancestors_of, match_workspace_processes, owners_for_port,
-        snapshot_processes_and_ports, ProcInfo,
+        process_belongs_to_workspace, snapshot_processes_and_ports, ProcInfo,
     },
 };
 use serde_json::{json, Value};
 use std::{
-    collections::HashSet,
+    collections::{BTreeMap, HashSet},
     fs::{self, OpenOptions},
     io::{Read, Seek, SeekFrom},
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpStream},
@@ -17,10 +17,13 @@ use std::{
     time::Duration,
 };
 
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Debug, Default)]
 pub struct StartOptions {
     pub new_port: bool,
     pub port: Option<u16>,
+    pub target: Option<String>,
+    pub upstream: Option<String>,
+    pub env: BTreeMap<String, String>,
 }
 
 #[cfg(target_os = "windows")]
@@ -119,6 +122,69 @@ pub fn stop_pid(pid: u32) -> Result<Value, String> {
     }
     kill_process_tree(pid)?;
     Ok(json!({ "ok": true, "pid": pid }))
+}
+
+fn classify_target_url(url: &str) -> Option<&'static str> {
+    let rest = url
+        .trim()
+        .strip_prefix("http://")
+        .or_else(|| url.trim().strip_prefix("https://"))?;
+    let authority = rest.split(&['/', '?', '#'][..]).next().unwrap_or(rest);
+    let host = if let Some(after) = authority.strip_prefix('[') {
+        after.split(']').next().unwrap_or("")
+    } else {
+        authority.split(':').next().unwrap_or("")
+    }
+    .to_ascii_lowercase();
+    if matches!(host.as_str(), "localhost" | "127.0.0.1" | "::1" | "0.0.0.0") {
+        Some("local")
+    } else if host.contains("canary") {
+        Some("canary")
+    } else if host.contains("staging") || host.contains(".pre.") || host.contains("-pre") || host.contains("uat") {
+        Some("staging")
+    } else if !host.is_empty() {
+        Some("remote")
+    } else {
+        None
+    }
+}
+
+fn infer_target_and_upstream(
+    spec: &ServiceSpec,
+    runtime_env: &BTreeMap<String, String>,
+    explicit_target: Option<&str>,
+    explicit_upstream: Option<&str>,
+) -> (Option<String>, Option<String>) {
+    let mut upstream = explicit_upstream
+        .filter(|s| !s.trim().is_empty())
+        .map(|s| s.trim().to_string())
+        .or_else(|| spec.upstream.clone().filter(|s| !s.trim().is_empty()));
+    if upstream.is_none() {
+        for map in [runtime_env, &spec.env] {
+            for (k, v) in map {
+                let ku = k.to_ascii_uppercase();
+                let is_upstream_key = ku.ends_with("_API_PROXY")
+                    || ku.ends_with("_API_URL")
+                    || ku.ends_with("_BACKEND_URL")
+                    || ku.ends_with("_UPSTREAM")
+                    || ku == "API_URL"
+                    || ku == "PROXY_TARGET";
+                if is_upstream_key && (v.starts_with("http://") || v.starts_with("https://")) {
+                    upstream = Some(v.trim().to_string());
+                    break;
+                }
+            }
+            if upstream.is_some() {
+                break;
+            }
+        }
+    }
+    let target = explicit_target
+        .filter(|s| !s.trim().is_empty())
+        .map(|s| s.trim().to_ascii_lowercase())
+        .or_else(|| spec.target.clone().filter(|s| !s.trim().is_empty()).map(|s| s.to_ascii_lowercase()))
+        .or_else(|| upstream.as_deref().and_then(classify_target_url).map(String::from));
+    (target, upstream)
 }
 
 fn substitute_port_override(input: &str, preferred: Option<u16>, active: Option<u16>) -> String {
@@ -284,7 +350,7 @@ fn start_service(
     env: &RegisteredEnv,
     workspace_dir: &Path,
     spec: &ServiceSpec,
-    opts: StartOptions,
+    opts: &StartOptions,
 ) -> Result<(ServiceLease, Option<String>), String> {
     if let Some(existing) = env.leases.get(&spec.name) {
         if existing.pid.is_some_and(is_pid_alive) {
@@ -321,6 +387,12 @@ fn start_service(
         .health
         .as_deref()
         .map(|h| substitute_port_override(h, spec.port, port));
+    let (target, upstream) = infer_target_and_upstream(
+        spec,
+        &opts.env,
+        opts.target.as_deref(),
+        opts.upstream.as_deref(),
+    );
     let cwd = match &spec.cwd {
         Some(rel) if !rel.trim().is_empty() => workspace_dir.join(rel),
         _ => workspace_dir.to_path_buf(),
@@ -370,6 +442,9 @@ fn start_service(
     for (k, v) in &spec.env {
         cmd.env(k, substitute_port(v, port));
     }
+    for (k, v) in &opts.env {
+        cmd.env(k, substitute_port(v, port));
+    }
 
     let child = cmd
         .spawn()
@@ -383,6 +458,9 @@ fn start_service(
             started_at: Some(now_ms()),
             log_path: Some(strip_win_prefix(&log_path)),
             desired_running: true,
+            adopted: false,
+            target,
+            upstream,
         },
         warning,
     ))
@@ -392,6 +470,7 @@ fn service_status_json(
     spec: &ServiceSpec,
     lease: Option<&ServiceLease>,
     allocated_port: Option<u16>,
+    workspace_dir: &Path,
     procs: &[ProcInfo],
     listening_ports: &HashSet<u16>,
 ) -> (Value, Option<u32>) {
@@ -404,6 +483,10 @@ fn service_status_json(
     let health = lease
         .and_then(|l| l.health.clone())
         .or_else(|| spec.health.as_deref().map(|h| substitute_port_override(h, spec.port, port)));
+    let (inferred_target, inferred_upstream) =
+        infer_target_and_upstream(spec, &BTreeMap::new(), None, None);
+    let target = lease.and_then(|l| l.target.clone()).or(inferred_target);
+    let upstream = lease.and_then(|l| l.upstream.clone()).or(inferred_upstream);
     let port_listening = port.is_some_and(|p| {
         if !listening_ports.is_empty() {
             listening_ports.contains(&p)
@@ -411,6 +494,10 @@ fn service_status_json(
             is_port_open(p)
         }
     });
+
+    let preliminary_owner = port.and_then(|p| owners_for_port(procs, p).into_iter().next());
+    let owner_is_workspace =
+        preliminary_owner.is_some_and(|o| process_belongs_to_workspace(o, workspace_dir));
 
     let state = if alive {
         match health.as_deref() {
@@ -435,18 +522,26 @@ fn service_status_json(
         }
     } else if lease.is_some_and(|l| l.desired_running) {
         if port_listening {
-            "orphaned"
+            if owner_is_workspace {
+                "workspace"
+            } else {
+                "orphaned"
+            }
         } else {
             "crashed"
         }
     } else if port_listening {
-        "external"
+        if owner_is_workspace {
+            "workspace"
+        } else {
+            "external"
+        }
     } else {
         "stopped"
     };
 
-    let owner = if matches!(state, "external" | "orphaned") {
-        port.and_then(|p| owners_for_port(procs, p).into_iter().next())
+    let owner = if matches!(state, "external" | "orphaned" | "workspace") {
+        preliminary_owner
     } else {
         None
     };
@@ -464,6 +559,9 @@ fn service_status_json(
         "autoPort": spec.auto_port,
         "url": url,
         "health": health,
+        "target": target,
+        "upstream": upstream,
+        "adopted": alive && lease.is_some_and(|l| l.adopted),
         "dependsOn": spec.depends_on,
         "pid": if alive { pid } else { None },
         "state": state,
@@ -474,6 +572,7 @@ fn service_status_json(
         "externalCmd": external_cmd,
         "externalCwd": owner.and_then(|o| o.cwd.as_deref()),
         "externalStartedAt": owner.and_then(|o| o.started_at_ms),
+        "ownerIsWorkspace": owner_is_workspace,
     });
     (value, external_pid)
 }
@@ -503,6 +602,7 @@ pub fn build_env_status_with_procs(
         }
     }
     let mut attached_external_pids = HashSet::new();
+    let workspace_path = Path::new(&env.workspace_dir);
     let services: Vec<Value> = match cfg {
         Some(ref c) => c
             .services
@@ -510,7 +610,8 @@ pub fn build_env_status_with_procs(
             .map(|spec| {
                 let lease = env.leases.get(&spec.name);
                 let allocated = store.ports.get(&format!("{}::{}", env.id, spec.name)).copied();
-                let (v, ext_pid) = service_status_json(spec, lease, allocated, procs, listening_ports);
+                let (v, ext_pid) =
+                    service_status_json(spec, lease, allocated, workspace_path, procs, listening_ports);
                 if let Some(p) = ext_pid {
                     attached_external_pids.insert(p);
                 }
@@ -521,7 +622,7 @@ pub fn build_env_status_with_procs(
     };
 
     let ext_ancestors = ancestors_of(procs, &attached_external_pids);
-    let bg_matches = match_workspace_processes(procs, Path::new(&env.workspace_dir), &managed_pids);
+    let bg_matches = match_workspace_processes(procs, workspace_path, &managed_pids);
     let background_processes: Vec<Value> = bg_matches
         .into_iter()
         .filter(|p| {
@@ -546,6 +647,7 @@ pub fn build_env_status_with_procs(
         .collect();
 
     let running = services.iter().filter(|s| s["state"] == "running").count();
+    let workspace_running = services.iter().filter(|s| s["state"] == "workspace").count();
     let starting = services.iter().filter(|s| s["state"] == "starting").count();
     let external = services.iter().filter(|s| s["state"] == "external").count();
     let issue = services
@@ -562,6 +664,8 @@ pub fn build_env_status_with_procs(
         "running"
     } else if running > 0 {
         "partial"
+    } else if workspace_running > 0 {
+        "workspace"
     } else if external > 0 {
         "external"
     } else {
@@ -578,6 +682,7 @@ pub fn build_env_status_with_procs(
         "configError": config_error,
         "state": overall,
         "runningCount": running,
+        "workspaceCount": workspace_running,
         "externalCount": external,
         "backgroundCount": background_processes.len(),
         "totalCount": services.len(),
@@ -598,6 +703,10 @@ pub fn list_all(dir: &Path) -> Value {
         .iter()
         .map(|e| e["runningCount"].as_u64().unwrap_or(0) as usize)
         .sum();
+    let workspace_services: usize = envs
+        .iter()
+        .map(|e| e["workspaceCount"].as_u64().unwrap_or(0) as usize)
+        .sum();
     let external_services: usize = envs
         .iter()
         .map(|e| e["externalCount"].as_u64().unwrap_or(0) as usize)
@@ -615,6 +724,7 @@ pub fn list_all(dir: &Path) -> Value {
         "summary": {
             "envCount": envs.len(),
             "runningServices": running_services,
+            "workspaceServices": workspace_services,
             "externalServices": external_services,
             "backgroundProcesses": background_processes,
             "totalServices": total_services,
@@ -647,16 +757,24 @@ pub fn start_env(
             }
         }
         let svc_opts = if only_service.is_some() {
-            opts
+            opts.clone()
         } else if opts.new_port && spec.port.is_some_and(is_port_open) {
             StartOptions {
                 new_port: true,
                 port: None,
+                target: opts.target.clone(),
+                upstream: opts.upstream.clone(),
+                env: opts.env.clone(),
             }
         } else {
-            StartOptions::default()
+            StartOptions {
+                target: opts.target.clone(),
+                upstream: opts.upstream.clone(),
+                env: opts.env.clone(),
+                ..StartOptions::default()
+            }
         };
-        let (lease, warn) = start_service(&mut store, &updated, &workspace_dir, spec, svc_opts)?;
+        let (lease, warn) = start_service(&mut store, &updated, &workspace_dir, spec, &svc_opts)?;
         if let Some(w) = warn {
             warnings.push(w);
         }
@@ -675,6 +793,93 @@ pub fn start_env(
         status["warnings"] = json!(warnings);
     }
     Ok(status)
+}
+
+/// Adopts an already-running process into a registered service lease so it is tracked
+/// as managed (running) without restarting it.
+pub fn adopt_service(
+    dir: &Path,
+    id: &str,
+    service: &str,
+    pid: Option<u32>,
+    port: Option<u16>,
+    target: Option<String>,
+    upstream: Option<String>,
+) -> Result<Value, String> {
+    let mut store = RegistryStore::load(dir);
+    let mut env = store
+        .envs
+        .get(id)
+        .cloned()
+        .ok_or_else(|| format!("未找到环境：{id}"))?;
+    let (cfg, workspace_dir) = load_config(Path::new(&env.config_path))?;
+    let spec = cfg
+        .services
+        .iter()
+        .find(|s| s.name == service)
+        .ok_or_else(|| format!("环境 {} 中不存在服务：{service}", env.name))?;
+    let (procs, _) = snapshot_processes_and_ports();
+    let active_port = port.or(spec.port);
+    let resolved_pid = match pid {
+        Some(p) => {
+            if !is_pid_alive(p) {
+                return Err(format!("指定进程不存在或已退出：PID {p}"));
+            }
+            p
+        }
+        None => {
+            let p = active_port.ok_or("缺少 pid 或可用端口以定位待纳管进程")?;
+            let owners = owners_for_port(&procs, p);
+            let chosen = owners
+                .iter()
+                .find(|o| process_belongs_to_workspace(o, &workspace_dir))
+                .or_else(|| owners.first())
+                .ok_or_else(|| format!("未找到监听端口 :{p} 的进程"))?;
+            chosen.pid
+        }
+    };
+    let url = spec
+        .url
+        .as_deref()
+        .map(|u| substitute_port_override(u, spec.port, active_port))
+        .or_else(|| active_port.map(|p| format!("http://localhost:{p}/")));
+    let health = spec
+        .health
+        .as_deref()
+        .map(|h| substitute_port_override(h, spec.port, active_port));
+    let (resolved_target, resolved_upstream) = infer_target_and_upstream(
+        spec,
+        &BTreeMap::new(),
+        target.as_deref(),
+        upstream.as_deref(),
+    );
+    if let Some(p) = active_port {
+        store.ports.insert(format!("{id}::{service}"), p);
+    }
+    let started_at = procs
+        .iter()
+        .find(|o| o.pid == resolved_pid)
+        .and_then(|o| o.started_at_ms)
+        .unwrap_or_else(now_ms);
+    env.leases.insert(
+        service.to_string(),
+        ServiceLease {
+            pid: Some(resolved_pid),
+            port: active_port,
+            url,
+            health,
+            started_at: Some(started_at),
+            log_path: None,
+            desired_running: true,
+            adopted: true,
+            target: resolved_target,
+            upstream: resolved_upstream,
+        },
+    );
+    env.updated_at = now_ms();
+    store.envs.insert(id.to_string(), env.clone());
+    store.save(dir)?;
+    Ok(build_env_status(&store, &env))
 }
 
 pub fn stop_env(dir: &Path, id: &str, only_service: Option<&str>) -> Result<Value, String> {
@@ -697,6 +902,7 @@ pub fn stop_env(dir: &Path, id: &str, only_service: Option<&str>) -> Result<Valu
         }
         lease.pid = None;
         lease.desired_running = false;
+        lease.adopted = false;
     }
     if let Some(target) = only_service {
         if !found {
@@ -720,6 +926,7 @@ pub fn cleanup_stale_leases(dir: &Path) -> Result<Value, String> {
             if lease.desired_running && !lease.pid.is_some_and(is_pid_alive) {
                 lease.pid = None;
                 lease.desired_running = false;
+                lease.adopted = false;
                 cleaned += 1;
             }
         }
@@ -921,5 +1128,64 @@ mod tests {
             substitute_port_override("http://localhost:${PORT}/", Some(4810), Some(4811)),
             "http://localhost:4811/"
         );
+    }
+
+    #[test]
+    fn infers_local_canary_staging_and_remote_targets() {
+        assert_eq!(classify_target_url("http://localhost:5839"), Some("local"));
+        assert_eq!(classify_target_url("http://[::1]:5839/api"), Some("local"));
+        assert_eq!(classify_target_url("https://canary.example.com"), Some("canary"));
+        assert_eq!(classify_target_url("https://staging.example.com"), Some("staging"));
+        assert_eq!(classify_target_url("https://api.example.com"), Some("remote"));
+    }
+
+    #[test]
+    fn distinguishes_workspace_process_from_external_process() {
+        let ws = Path::new(r"C:\projects\demo");
+        let spec = ServiceSpec {
+            name: "web".into(),
+            kind: crate::config::ServiceKind::Frontend,
+            cmd: "vite --port ${PORT}".into(),
+            cwd: Some("packages/app".into()),
+            port: Some(4810),
+            auto_port: false,
+            port_env: None,
+            url: Some("http://localhost:4810/".into()),
+            health: None,
+            target: None,
+            upstream: None,
+            env: BTreeMap::new(),
+            depends_on: vec![],
+        };
+        let mut ports = HashSet::new();
+        ports.insert(4810);
+
+        let same_ws = vec![ProcInfo {
+            pid: 500,
+            ppid: 1,
+            name: "node.exe".into(),
+            cwd: Some(r"C:\projects\demo\packages\app".into()),
+            cmdline: Some("node vite.js".into()),
+            exe_path: None,
+            ports: vec![4810],
+            started_at_ms: Some(1),
+        }];
+        let (val_ws, _) = service_status_json(&spec, None, None, ws, &same_ws, &ports);
+        assert_eq!(val_ws["state"], "workspace");
+        assert_eq!(val_ws["ownerIsWorkspace"], true);
+
+        let other_ws = vec![ProcInfo {
+            pid: 600,
+            ppid: 1,
+            name: "node.exe".into(),
+            cwd: Some(r"C:\projects\other".into()),
+            cmdline: Some("node other.js".into()),
+            exe_path: None,
+            ports: vec![4810],
+            started_at_ms: Some(1),
+        }];
+        let (val_ext, _) = service_status_json(&spec, None, None, ws, &other_ws, &ports);
+        assert_eq!(val_ext["state"], "external");
+        assert_eq!(val_ext["ownerIsWorkspace"], false);
     }
 }

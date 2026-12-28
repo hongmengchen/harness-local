@@ -1,17 +1,36 @@
 use crate::{
     config::{load_config, resolve_config_path, strip_win_prefix},
     process::{
-        build_env_status, cleanup_stale_leases, list_all, open_folder, open_url, read_log_tail,
-        start_env, stop_env, stop_pid, StartOptions,
+        adopt_service, build_env_status, cleanup_stale_leases, list_all, open_folder, open_url,
+        read_log_tail, start_env, stop_env, stop_pid, StartOptions,
     },
     registry::{data_dir, RegistryStore},
 };
 use serde_json::{json, Value};
 use std::{
+    collections::BTreeMap,
     env,
     io::{self, BufRead, Write},
     path::Path,
 };
+
+fn parse_start_opts(obj: &Value) -> StartOptions {
+    let mut env_map = BTreeMap::new();
+    if let Some(m) = obj.get("env").and_then(Value::as_object) {
+        for (k, v) in m {
+            if let Some(s) = v.as_str() {
+                env_map.insert(k.clone(), s.to_string());
+            }
+        }
+    }
+    StartOptions {
+        new_port: obj.get("newPort").and_then(Value::as_bool).unwrap_or(false),
+        port: obj.get("port").and_then(Value::as_u64).and_then(|p| u16::try_from(p).ok()),
+        target: obj.get("target").and_then(Value::as_str).map(String::from),
+        upstream: obj.get("upstream").and_then(Value::as_str).map(String::from),
+        env: env_map,
+    }
+}
 
 fn arg_val<'a>(args: &'a [Value], idx: usize) -> Option<&'a Value> {
     args.get(idx)
@@ -67,11 +86,7 @@ fn handle(dir: &Path, method: &str, args: &[Value]) -> Result<Value, String> {
             let obj = arg_val(args, 0).ok_or("缺少参数")?;
             let id = obj.get("id").and_then(Value::as_str).ok_or("缺少 id")?;
             let service = obj.get("service").and_then(Value::as_str);
-            let opts = StartOptions {
-                new_port: obj.get("newPort").and_then(Value::as_bool).unwrap_or(false),
-                port: obj.get("port").and_then(Value::as_u64).and_then(|p| u16::try_from(p).ok()),
-            };
-            start_env(dir, id, service, opts)
+            start_env(dir, id, service, parse_start_opts(obj))
         }
         "stop" => {
             let obj = arg_val(args, 0).ok_or("缺少参数")?;
@@ -83,12 +98,19 @@ fn handle(dir: &Path, method: &str, args: &[Value]) -> Result<Value, String> {
             let obj = arg_val(args, 0).ok_or("缺少参数")?;
             let id = obj.get("id").and_then(Value::as_str).ok_or("缺少 id")?;
             let service = obj.get("service").and_then(Value::as_str);
-            let opts = StartOptions {
-                new_port: obj.get("newPort").and_then(Value::as_bool).unwrap_or(false),
-                port: obj.get("port").and_then(Value::as_u64).and_then(|p| u16::try_from(p).ok()),
-            };
+            let opts = parse_start_opts(obj);
             let _ = stop_env(dir, id, service);
             start_env(dir, id, service, opts)
+        }
+        "adopt" => {
+            let obj = arg_val(args, 0).ok_or("缺少参数")?;
+            let id = obj.get("id").and_then(Value::as_str).ok_or("缺少 id")?;
+            let service = obj.get("service").and_then(Value::as_str).ok_or("缺少 service")?;
+            let pid = obj.get("pid").and_then(Value::as_u64).and_then(|p| u32::try_from(p).ok());
+            let port = obj.get("port").and_then(Value::as_u64).and_then(|p| u16::try_from(p).ok());
+            let target = obj.get("target").and_then(Value::as_str).map(String::from);
+            let upstream = obj.get("upstream").and_then(Value::as_str).map(String::from);
+            adopt_service(dir, id, service, pid, port, target, upstream)
         }
         "stopPid" => {
             let obj = arg_val(args, 0).ok_or("缺少参数")?;
