@@ -3,7 +3,7 @@ use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, HashSet},
     env, fs,
-    net::{TcpListener, TcpStream},
+    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener, TcpStream},
     path::{Path, PathBuf},
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
@@ -196,13 +196,23 @@ fn infer_repo_name(workspace_dir: &Path, fallback: &str) -> String {
         .to_string()
 }
 
+fn is_port_open_addr(addr: SocketAddr) -> bool {
+    TcpStream::connect_timeout(&addr, Duration::from_millis(250)).is_ok()
+}
+
 pub fn is_port_free(port: u16) -> bool {
-    TcpListener::bind(("127.0.0.1", port)).is_ok()
+    if TcpListener::bind((Ipv4Addr::LOCALHOST, port)).is_err() {
+        return false;
+    }
+    match TcpListener::bind((Ipv6Addr::LOCALHOST, port)) {
+        Ok(_) => true,
+        Err(_) => !is_port_open_addr(SocketAddr::new(IpAddr::V6(Ipv6Addr::LOCALHOST), port)),
+    }
 }
 
 pub fn is_port_open(port: u16) -> bool {
-    let addr = std::net::SocketAddr::from(([127, 0, 0, 1], port));
-    TcpStream::connect_timeout(&addr, Duration::from_millis(250)).is_ok()
+    is_port_open_addr(SocketAddr::from(([127, 0, 0, 1], port)))
+        || is_port_open_addr(SocketAddr::new(IpAddr::V6(Ipv6Addr::LOCALHOST), port))
 }
 
 #[cfg(test)]
@@ -231,5 +241,18 @@ mod tests {
             infer_repo_name(Path::new(r"C:\projects\demo"), "fallback"),
             "demo"
         );
+    }
+
+    #[test]
+    fn detects_ipv6_loopback_listener_and_busy_port() {
+        let listener = match TcpListener::bind((Ipv6Addr::LOCALHOST, 0)) {
+            Ok(l) => l,
+            Err(e) if e.kind() == std::io::ErrorKind::AddrNotAvailable => return,
+            Err(e) => panic!("failed to bind IPv6 loopback: {e}"),
+        };
+        let port = listener.local_addr().unwrap().port();
+        assert!(is_port_open(port), "expected IPv6 listener on ::1:{port} to be detected");
+        assert!(!is_port_free(port), "expected occupied ::1:{port} to not be free");
+        drop(listener);
     }
 }

@@ -6,7 +6,7 @@ use serde_json::{json, Value};
 use std::{
     fs::{self, OpenOptions},
     io::{Read, Seek, SeekFrom},
-    net::{SocketAddr, TcpStream},
+    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpStream},
     path::{Path, PathBuf},
     process::{Command, Stdio},
     time::Duration,
@@ -154,52 +154,80 @@ pub fn kill_process_tree(pid: u32) -> Result<(), String> {
     }
 }
 
-/// Lightweight HTTP probe using raw TcpStream (no TLS/external deps needed for localhost).
-fn probe_http_local(url: &str) -> bool {
-    let rest = url
-        .strip_prefix("http://")
-        .or_else(|| url.strip_prefix("https://"));
-    let Some(rest) = rest else {
-        return false;
+fn parse_local_http_targets(url: &str) -> Option<(Vec<SocketAddr>, String, String)> {
+    let (scheme, rest) = if let Some(r) = url.strip_prefix("http://") {
+        ("http", r)
+    } else if let Some(r) = url.strip_prefix("https://") {
+        ("https", r)
+    } else {
+        return None;
     };
+    let default_port = if scheme == "https" { 443 } else { 80 };
     let (host_port, path) = match rest.find('/') {
         Some(i) => (&rest[..i], &rest[i..]),
         None => (rest, "/"),
     };
-    let (host, port) = match host_port.rsplit_once(':') {
-        Some((h, p)) => (h, p.parse::<u16>().unwrap_or(80)),
-        None => (host_port, 80),
+    let (host, port) = if let Some(after_bracket) = host_port.strip_prefix('[') {
+        let end = after_bracket.find(']')?;
+        let h = &after_bracket[..end];
+        let tail = &after_bracket[end + 1..];
+        let p = match tail.strip_prefix(':') {
+            Some(port_str) => port_str.parse::<u16>().ok()?,
+            None if tail.is_empty() => default_port,
+            None => return None,
+        };
+        (h, p)
+    } else {
+        match host_port.rsplit_once(':') {
+            Some((h, port_str)) => (h, port_str.parse::<u16>().ok()?),
+            None => (host_port, default_port),
+        }
     };
-    let ip: std::net::IpAddr = match host {
-        "localhost" | "127.0.0.1" => std::net::IpAddr::from([127, 0, 0, 1]),
-        other => match other.parse() {
-            Ok(ip) => ip,
-            Err(_) => return false,
-        },
+    let addrs = match host {
+        "localhost" => vec![
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port),
+            SocketAddr::new(IpAddr::V6(Ipv6Addr::LOCALHOST), port),
+        ],
+        other => {
+            let ip: IpAddr = other.parse().ok()?;
+            vec![SocketAddr::new(ip, port)]
+        }
     };
-    let addr = SocketAddr::new(ip, port);
-    let Ok(mut stream) = TcpStream::connect_timeout(&addr, Duration::from_millis(300)) else {
+    Some((addrs, host_port.to_string(), path.to_string()))
+}
+
+/// Lightweight HTTP probe using raw TcpStream (no TLS/external deps needed for localhost).
+fn probe_http_local(url: &str) -> bool {
+    let Some((addrs, host_port, path)) = parse_local_http_targets(url) else {
         return false;
     };
-    let _ = stream.set_read_timeout(Some(Duration::from_millis(400)));
-    let _ = stream.set_write_timeout(Some(Duration::from_millis(400)));
     use std::io::Write;
     let req = format!("GET {path} HTTP/1.1\r\nHost: {host_port}\r\nConnection: close\r\n\r\n");
-    if stream.write_all(req.as_bytes()).is_err() {
-        return false;
+    for addr in addrs {
+        let Ok(mut stream) = TcpStream::connect_timeout(&addr, Duration::from_millis(300)) else {
+            continue;
+        };
+        let _ = stream.set_read_timeout(Some(Duration::from_millis(400)));
+        let _ = stream.set_write_timeout(Some(Duration::from_millis(400)));
+        if stream.write_all(req.as_bytes()).is_err() {
+            continue;
+        }
+        let mut buf = [0u8; 64];
+        let n = stream.read(&mut buf).unwrap_or(0);
+        if n == 0 {
+            continue;
+        }
+        let line = String::from_utf8_lossy(&buf[..n]);
+        let code = line
+            .split_whitespace()
+            .nth(1)
+            .and_then(|s| s.parse::<u16>().ok())
+            .unwrap_or(0);
+        if (200..400).contains(&code) {
+            return true;
+        }
     }
-    let mut buf = [0u8; 64];
-    let n = stream.read(&mut buf).unwrap_or(0);
-    if n == 0 {
-        return false;
-    }
-    let line = String::from_utf8_lossy(&buf[..n]);
-    let code = line
-        .split_whitespace()
-        .nth(1)
-        .and_then(|s| s.parse::<u16>().ok())
-        .unwrap_or(0);
-    (200..400).contains(&code)
+    false
 }
 
 fn log_file_path(env_id: &str, service_name: &str) -> PathBuf {
@@ -398,6 +426,7 @@ pub fn build_env_status(store: &RegistryStore, env: &RegisteredEnv) -> Value {
 
     let running = services.iter().filter(|s| s["state"] == "running").count();
     let starting = services.iter().filter(|s| s["state"] == "starting").count();
+    let external = services.iter().filter(|s| s["state"] == "external").count();
     let issue = services
         .iter()
         .filter(|s| matches!(s["state"].as_str(), Some("crashed" | "unhealthy" | "orphaned")))
@@ -412,6 +441,8 @@ pub fn build_env_status(store: &RegistryStore, env: &RegisteredEnv) -> Value {
         "running"
     } else if running > 0 {
         "partial"
+    } else if external > 0 {
+        "external"
     } else {
         "stopped"
     };
@@ -426,6 +457,7 @@ pub fn build_env_status(store: &RegistryStore, env: &RegisteredEnv) -> Value {
         "configError": config_error,
         "state": overall,
         "runningCount": running,
+        "externalCount": external,
         "totalCount": services.len(),
         "services": services,
     })
@@ -659,6 +691,60 @@ mod tests {
         assert!(logs.contains("[redacted]"), "expected redacted secret, got: {logs:?}");
         assert!(!logs.contains("test-secret"), "secret leaked in logs: {logs:?}");
         let _ = stop_env(&dir, &env.id, None);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn probes_http_over_ipv6_loopback() {
+        use std::io::Write;
+        let listener = match std::net::TcpListener::bind((Ipv6Addr::LOCALHOST, 0)) {
+            Ok(l) => l,
+            Err(e) if e.kind() == std::io::ErrorKind::AddrNotAvailable => return,
+            Err(e) => panic!("failed to bind IPv6 loopback: {e}"),
+        };
+        let port = listener.local_addr().unwrap().port();
+        let handle = std::thread::spawn(move || {
+            for _ in 0..2 {
+                if let Ok((mut stream, _)) = listener.accept() {
+                    let mut buf = [0u8; 256];
+                    let _ = stream.read(&mut buf);
+                    let _ = stream.write_all(
+                        b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
+                    );
+                }
+            }
+        });
+        assert!(probe_http_local(&format!("http://localhost:{port}/healthz")));
+        assert!(probe_http_local(&format!("http://[::1]:{port}/healthz")));
+        handle.join().unwrap();
+    }
+
+    #[test]
+    fn env_status_reports_external_when_only_external_listener_exists() {
+        let listener = match std::net::TcpListener::bind((Ipv6Addr::LOCALHOST, 0)) {
+            Ok(l) => l,
+            Err(e) if e.kind() == std::io::ErrorKind::AddrNotAvailable => return,
+            Err(e) => panic!("failed to bind IPv6 loopback: {e}"),
+        };
+        let port = listener.local_addr().unwrap().port();
+        let dir = std::env::temp_dir().join(format!("hl-ext-test-{}", now_ms()));
+        fs::create_dir_all(&dir).unwrap();
+        let cfg_file = dir.join("hd.yaml");
+        fs::write(
+            &cfg_file,
+            format!(
+                "schemaVersion: 1\nname: ext-test\nservices:\n  - name: web\n    kind: frontend\n    cmd: \"echo web\"\n    port: {port}\n    autoPort: false\n"
+            ),
+        )
+        .unwrap();
+        let (cfg, ws) = load_config(&cfg_file).unwrap();
+        let mut store = RegistryStore::default();
+        let env = store.upsert_env(&cfg_file, &ws, &cfg);
+        let status = build_env_status(&store, &env);
+        assert_eq!(status["services"][0]["state"], "external");
+        assert_eq!(status["state"], "external");
+        assert_eq!(status["externalCount"], 1);
+        drop(listener);
         let _ = fs::remove_dir_all(&dir);
     }
 }

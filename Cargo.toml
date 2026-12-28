@@ -1,6 +1,6 @@
 [package]
 name = "harness-local"
-version = "0.1.1"
+version = "0.1.2"
 edition = "2021"
 license = "MIT"
 description = "Local dev environment manager with unified GUI, CLI, and MCP server for multi-worktree agent workflows"
