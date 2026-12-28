@@ -4,7 +4,7 @@ use crate::{
         adopt_service, build_env_status, cleanup_stale_leases, list_all, open_folder, open_url,
         read_log_tail, start_env, stop_env, stop_pid, StartOptions,
     },
-    registry::{data_dir, RegistryStore},
+    registry::{data_dir, sync_stable_binary, RegistryStore},
 };
 use serde_json::{json, Value};
 use std::{
@@ -160,19 +160,22 @@ fn handle(dir: &Path, method: &str, args: &[Value]) -> Result<Value, String> {
             Ok(json!({ "ok": true }))
         }
         "mcpInfo" => {
-            let exe = env::current_exe()
+            let active = env::current_exe()
                 .map(|p| strip_win_prefix(&p))
                 .unwrap_or_else(|_| "harness-local".into());
+            let stable = strip_win_prefix(&sync_stable_binary(dir));
             let snippet = json!({
                 "mcpServers": {
                     "harness-local": {
-                        "command": exe,
+                        "command": stable,
                         "args": ["mcp"]
                     }
                 }
             });
             Ok(json!({
-                "command": exe,
+                "version": env!("CARGO_PKG_VERSION"),
+                "command": stable,
+                "activeBinary": active,
                 "args": ["mcp"],
                 "dataDir": strip_win_prefix(dir),
                 "configJson": serde_json::to_string_pretty(&snippet).unwrap_or_default(),
@@ -185,6 +188,7 @@ fn handle(dir: &Path, method: &str, args: &[Value]) -> Result<Value, String> {
 
 pub fn run_stdio() -> i32 {
     let dir = data_dir();
+    let _ = sync_stable_binary(&dir);
     let stdin = io::stdin();
     let mut stdout = io::stdout();
     for line in stdin.lock().lines() {

@@ -28,6 +28,70 @@ pub fn data_dir() -> PathBuf {
     PathBuf::from(".harness-local")
 }
 
+pub fn stable_bin_path(dir: &Path) -> PathBuf {
+    let exe_name = if cfg!(target_os = "windows") {
+        "harness-local.exe"
+    } else {
+        "harness-local"
+    };
+    dir.join("bin").join(exe_name)
+}
+
+/// Copies the active plugin binary into a version-independent stable path so MCP
+/// client configs do not get pinned to an old content-addressed plugin directory
+/// after Harness Desk updates the plugin.
+pub fn sync_stable_binary(dir: &Path) -> PathBuf {
+    let Ok(current) = env::current_exe() else {
+        return stable_bin_path(dir);
+    };
+    sync_binary_from_path(dir, &current).unwrap_or(current)
+}
+
+fn sync_binary_from_path(dir: &Path, src: &Path) -> Result<PathBuf, String> {
+    let bin_dir = dir.join("bin");
+    fs::create_dir_all(&bin_dir).map_err(|e| format!("创建 bin 目录失败：{e}"))?;
+
+    // Best-effort cleanup of unlocked stale .old binaries left by prior upgrades.
+    if let Ok(entries) = fs::read_dir(&bin_dir) {
+        for entry in entries.flatten() {
+            let name = entry.file_name().to_string_lossy().to_string();
+            if name.starts_with("harness-local.old.") {
+                let _ = fs::remove_file(entry.path());
+            }
+        }
+    }
+
+    let dest = stable_bin_path(dir);
+    let src_bytes = fs::read(src).map_err(|e| format!("读取当前二进制失败：{e}"))?;
+    let up_to_date = dest
+        .is_file()
+        .then(|| fs::read(&dest).ok())
+        .flatten()
+        .is_some_and(|existing| existing == src_bytes);
+
+    if !up_to_date {
+        let tmp = bin_dir.join(format!("harness-local.tmp.{}", now_ms()));
+        fs::write(&tmp, &src_bytes).map_err(|e| format!("写入临时二进制失败：{e}"))?;
+        if fs::rename(&tmp, &dest).is_err() {
+            // On Windows, a running .exe cannot be overwritten, but it can be renamed aside.
+            let old = bin_dir.join(format!(
+                "harness-local.old.{}{}",
+                now_ms(),
+                if cfg!(target_os = "windows") { ".exe" } else { "" }
+            ));
+            if dest.exists() {
+                let _ = fs::rename(&dest, &old);
+            }
+            if let Err(e) = fs::rename(&tmp, &dest) {
+                let _ = fs::remove_file(&tmp);
+                return Err(format!("替换稳定二进制失败：{e}"));
+            }
+        }
+    }
+    let _ = fs::write(bin_dir.join("current-bin.txt"), strip_win_prefix(src));
+    Ok(dest)
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ServiceLease {
@@ -310,5 +374,26 @@ mod tests {
             .allocate_alternate_port("env-x", "web", Some(port), Some(port))
             .is_err());
         drop(listener);
+    }
+
+    #[test]
+    fn syncs_stable_binary_and_replaces_existing_file() {
+        let dir = std::env::temp_dir().join(format!("hl-bin-test-{}", now_ms()));
+        fs::create_dir_all(&dir).unwrap();
+        let src1 = dir.join("v1.exe");
+        let src2 = dir.join("v2.exe");
+        fs::write(&src1, b"binary-v1").unwrap();
+        fs::write(&src2, b"binary-v2-longer").unwrap();
+
+        let dest = sync_binary_from_path(&dir, &src1).unwrap();
+        assert_eq!(dest, stable_bin_path(&dir));
+        assert_eq!(fs::read(&dest).unwrap(), b"binary-v1");
+
+        let dest2 = sync_binary_from_path(&dir, &src2).unwrap();
+        assert_eq!(dest2, dest);
+        assert_eq!(fs::read(&dest2).unwrap(), b"binary-v2-longer");
+        let ptr = fs::read_to_string(dir.join("bin").join("current-bin.txt")).unwrap();
+        assert!(ptr.ends_with("v2.exe"));
+        let _ = fs::remove_dir_all(&dir);
     }
 }
