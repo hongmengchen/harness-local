@@ -1091,22 +1091,63 @@ mod tests {
             Err(e) => panic!("failed to bind IPv6 loopback: {e}"),
         };
         let port = listener.local_addr().unwrap().port();
+        let address = listener.local_addr().unwrap();
+        listener.set_nonblocking(true).unwrap();
         let handle = std::thread::spawn(move || {
-            for _ in 0..2 {
-                if let Ok((mut stream, _)) = listener.accept() {
-                    let mut buf = [0u8; 256];
-                    let _ = stream.read(&mut buf);
-                    let _ = stream.write_all(
-                        b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
-                    );
-                    let _ = stream.flush();
-                    let _ = stream.shutdown(std::net::Shutdown::Write);
+            let until = std::time::Instant::now() + Duration::from_secs(4);
+            let mut hosts = Vec::new();
+            while hosts.len() < 2 && std::time::Instant::now() < until {
+                let mut stream = match listener.accept() {
+                    Ok((stream, _)) => stream,
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(2));
+                        continue;
+                    }
+                    Err(e) => panic!("accept: {e}"),
+                };
+                stream.set_nonblocking(false).unwrap();
+                stream
+                    .set_read_timeout(Some(Duration::from_millis(100)))
+                    .unwrap();
+                let mut request = [0u8; 256];
+                let mut len = 0;
+                while len < request.len() && !request[..len].ends_with(b"\r\n\r\n") {
+                    match stream.read(&mut request[len..]) {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => len += n,
+                    }
                 }
+                // Concurrent port discovery can connect and immediately close.
+                // Only complete probe requests consume either of our two replies.
+                let request = String::from_utf8_lossy(&request[..len]);
+                if !request.starts_with("GET /healthz HTTP/1.1\r\n")
+                    || !request.ends_with("\r\n\r\n")
+                {
+                    continue;
+                }
+                let host = request
+                    .lines()
+                    .find_map(|line| line.strip_prefix("Host: "))
+                    .unwrap();
+                hosts.push(host.to_owned());
+                stream
+                    .write_all(
+                        b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
+                    )
+                    .unwrap();
             }
+            hosts
         });
-        assert!(probe_http_local(&format!("http://localhost:{port}/healthz")));
+        // Reproduce the empty port check even when the suite runs serially.
+        drop(TcpStream::connect(address).unwrap());
+        assert!(probe_http_local(&format!(
+            "http://localhost:{port}/healthz"
+        )));
         assert!(probe_http_local(&format!("http://[::1]:{port}/healthz")));
-        handle.join().unwrap();
+        assert_eq!(
+            handle.join().unwrap(),
+            [format!("localhost:{port}"), format!("[::1]:{port}")]
+        );
     }
 
     #[test]
