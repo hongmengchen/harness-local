@@ -34,7 +34,7 @@ services:
 
   - name: web
     kind: frontend
-    cmd: npm run dev -- --port ${PORT}
+    cmd: pnpm run dev --port ${PORT}
     cwd: frontend
     port: 5173
     portEnv: PORT

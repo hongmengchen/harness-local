@@ -1,0 +1,954 @@
+{
+  "openapi": "3.0.3",
+  "info": {
+    "title": "harness-local IPC",
+    "version": "2.0",
+    "description": "Local protocol 2. Paths are logical operation IDs. Transport is Desk IPC."
+  },
+  "paths": {
+    "/harness-local/list": {
+      "post": {
+        "operationId": "callList",
+        "x-ipc-arguments": [],
+        "responses": {
+          "200": {
+            "description": "Decoded IPC value",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/LocalStatus"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/harness-local/register": {
+      "post": {
+        "operationId": "callRegister",
+        "x-ipc-arguments": [
+          "input"
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "input": {
+                    "type": "object",
+                    "properties": {
+                      "configPath": {
+                        "type": "string"
+                      }
+                    },
+                    "required": [
+                      "configPath"
+                    ]
+                  }
+                },
+                "required": [
+                  "input"
+                ]
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Decoded IPC value",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/LocalResult"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/harness-local/unregister": {
+      "post": {
+        "operationId": "callUnregister",
+        "x-ipc-arguments": [
+          "input"
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "input": {
+                    "type": "object",
+                    "properties": {
+                      "id": {
+                        "type": "string"
+                      },
+                      "stop": {
+                        "type": "boolean"
+                      }
+                    },
+                    "required": [
+                      "id"
+                    ]
+                  }
+                },
+                "required": [
+                  "input"
+                ]
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Decoded IPC value",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/LocalResult"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/harness-local/validate": {
+      "post": {
+        "operationId": "callValidate",
+        "x-ipc-arguments": [
+          "input"
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "input": {
+                    "type": "object",
+                    "properties": {
+                      "configPath": {
+                        "type": "string"
+                      }
+                    },
+                    "required": [
+                      "configPath"
+                    ]
+                  }
+                },
+                "required": [
+                  "input"
+                ]
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Decoded IPC value",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "ok": {
+                      "type": "boolean"
+                    },
+                    "name": {
+                      "type": "string"
+                    },
+                    "workspaceDir": {
+                      "type": "string"
+                    },
+                    "configPath": {
+                      "type": "string"
+                    },
+                    "services": {
+                      "type": "array",
+                      "items": {
+                        "type": "object",
+                        "additionalProperties": true
+                      }
+                    }
+                  },
+                  "required": [
+                    "ok",
+                    "name",
+                    "workspaceDir",
+                    "configPath",
+                    "services"
+                  ]
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/harness-local/start": {
+      "post": {
+        "operationId": "callStart",
+        "x-ipc-arguments": [
+          "input"
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "input": {
+                    "type": "object",
+                    "properties": {
+                      "id": {
+                        "type": "string"
+                      },
+                      "service": {
+                        "type": "string"
+                      },
+                      "newPort": {
+                        "type": "boolean"
+                      },
+                      "port": {
+                        "type": "integer"
+                      },
+                      "target": {
+                        "type": "string"
+                      },
+                      "upstream": {
+                        "type": "string"
+                      },
+                      "env": {
+                        "type": "object",
+                        "additionalProperties": {
+                          "type": "string"
+                        }
+                      }
+                    },
+                    "required": [
+                      "id"
+                    ]
+                  }
+                },
+                "required": [
+                  "input"
+                ]
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Decoded IPC value",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/LocalResult"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/harness-local/stop": {
+      "post": {
+        "operationId": "callStop",
+        "x-ipc-arguments": [
+          "input"
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "input": {
+                    "type": "object",
+                    "properties": {
+                      "id": {
+                        "type": "string"
+                      },
+                      "service": {
+                        "type": "string"
+                      }
+                    },
+                    "required": [
+                      "id"
+                    ]
+                  }
+                },
+                "required": [
+                  "input"
+                ]
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Decoded IPC value",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/LocalResult"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/harness-local/restart": {
+      "post": {
+        "operationId": "callRestart",
+        "x-ipc-arguments": [
+          "input"
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "input": {
+                    "type": "object",
+                    "properties": {
+                      "id": {
+                        "type": "string"
+                      },
+                      "service": {
+                        "type": "string"
+                      },
+                      "newPort": {
+                        "type": "boolean"
+                      },
+                      "port": {
+                        "type": "integer"
+                      },
+                      "target": {
+                        "type": "string"
+                      },
+                      "upstream": {
+                        "type": "string"
+                      },
+                      "env": {
+                        "type": "object",
+                        "additionalProperties": {
+                          "type": "string"
+                        }
+                      }
+                    },
+                    "required": [
+                      "id"
+                    ]
+                  }
+                },
+                "required": [
+                  "input"
+                ]
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Decoded IPC value",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/LocalResult"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/harness-local/adopt": {
+      "post": {
+        "operationId": "callAdopt",
+        "x-ipc-arguments": [
+          "input"
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "input": {
+                    "type": "object",
+                    "properties": {
+                      "id": {
+                        "type": "string"
+                      },
+                      "service": {
+                        "type": "string"
+                      },
+                      "newPort": {
+                        "type": "boolean"
+                      },
+                      "port": {
+                        "type": "integer"
+                      },
+                      "target": {
+                        "type": "string"
+                      },
+                      "upstream": {
+                        "type": "string"
+                      },
+                      "env": {
+                        "type": "object",
+                        "additionalProperties": {
+                          "type": "string"
+                        }
+                      },
+                      "pid": {
+                        "type": "integer"
+                      }
+                    },
+                    "required": [
+                      "id",
+                      "service"
+                    ]
+                  }
+                },
+                "required": [
+                  "input"
+                ]
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Decoded IPC value",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/LocalResult"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/harness-local/stopPid": {
+      "post": {
+        "operationId": "callStopPid",
+        "x-ipc-arguments": [
+          "input"
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "input": {
+                    "type": "object",
+                    "properties": {
+                      "pid": {
+                        "type": "integer"
+                      }
+                    },
+                    "required": [
+                      "pid"
+                    ]
+                  }
+                },
+                "required": [
+                  "input"
+                ]
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Decoded IPC value",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/LocalResult"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/harness-local/logs": {
+      "post": {
+        "operationId": "callLogs",
+        "x-ipc-arguments": [
+          "input"
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "input": {
+                    "type": "object",
+                    "properties": {
+                      "id": {
+                        "type": "string"
+                      },
+                      "service": {
+                        "type": "string"
+                      },
+                      "tail": {
+                        "type": "integer"
+                      }
+                    },
+                    "required": [
+                      "id",
+                      "service"
+                    ]
+                  }
+                },
+                "required": [
+                  "input"
+                ]
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Decoded IPC value",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "id": {
+                      "type": "string"
+                    },
+                    "service": {
+                      "type": "string"
+                    },
+                    "logs": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "id",
+                    "service",
+                    "logs"
+                  ]
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/harness-local/openUrl": {
+      "post": {
+        "operationId": "callOpenUrl",
+        "x-ipc-arguments": [
+          "input"
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "input": {
+                    "type": "object",
+                    "properties": {
+                      "url": {
+                        "type": "string"
+                      }
+                    },
+                    "required": [
+                      "url"
+                    ]
+                  }
+                },
+                "required": [
+                  "input"
+                ]
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Decoded IPC value",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "ok": {
+                      "type": "boolean"
+                    }
+                  },
+                  "required": [
+                    "ok"
+                  ]
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/harness-local/openFolder": {
+      "post": {
+        "operationId": "callOpenFolder",
+        "x-ipc-arguments": [
+          "input"
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "input": {
+                    "type": "object",
+                    "properties": {
+                      "path": {
+                        "type": "string"
+                      },
+                      "target": {
+                        "type": "string"
+                      }
+                    },
+                    "required": [
+                      "path",
+                      "target"
+                    ]
+                  }
+                },
+                "required": [
+                  "input"
+                ]
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Decoded IPC value",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "ok": {
+                      "type": "boolean"
+                    }
+                  },
+                  "required": [
+                    "ok"
+                  ]
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/harness-local/mcpInfo": {
+      "post": {
+        "operationId": "callMcpInfo",
+        "x-ipc-arguments": [],
+        "responses": {
+          "200": {
+            "description": "Decoded IPC value",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "version": {
+                      "type": "string"
+                    },
+                    "command": {
+                      "type": "string"
+                    },
+                    "activeBinary": {
+                      "type": "string"
+                    },
+                    "args": {
+                      "type": "array",
+                      "items": {
+                        "type": "string"
+                      }
+                    },
+                    "dataDir": {
+                      "type": "string"
+                    },
+                    "configJson": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "version",
+                    "command",
+                    "activeBinary",
+                    "args",
+                    "dataDir",
+                    "configJson"
+                  ]
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/harness-local/cleanupStale": {
+      "post": {
+        "operationId": "callCleanupStale",
+        "x-ipc-arguments": [],
+        "responses": {
+          "200": {
+            "description": "Decoded IPC value",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/LocalResult"
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  },
+  "components": {
+    "schemas": {
+      "LocalProcess": {
+        "type": "object",
+        "properties": {
+          "name": {
+            "type": "string"
+          },
+          "pid": {
+            "type": "integer"
+          },
+          "ports": {
+            "type": "array",
+            "items": {
+              "type": "integer"
+            }
+          },
+          "url": {
+            "type": "string"
+          },
+          "cmd": {
+            "type": "string"
+          },
+          "cwd": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "name",
+          "pid",
+          "ports"
+        ]
+      },
+      "LocalService": {
+        "type": "object",
+        "properties": {
+          "name": {
+            "type": "string"
+          },
+          "state": {
+            "type": "string"
+          },
+          "kind": {
+            "type": "string"
+          },
+          "pid": {
+            "type": "integer"
+          },
+          "url": {
+            "type": "string"
+          },
+          "port": {
+            "type": "integer"
+          },
+          "upstream": {
+            "type": "string"
+          },
+          "cmd": {
+            "type": "string"
+          },
+          "externalPid": {
+            "type": "integer"
+          },
+          "externalName": {
+            "type": "string"
+          },
+          "externalCwd": {
+            "type": "string"
+          },
+          "externalCmd": {
+            "type": "string"
+          },
+          "target": {
+            "type": "string"
+          },
+          "adopted": {
+            "type": "boolean"
+          },
+          "occupiedBy": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "name",
+          "state",
+          "kind"
+        ]
+      },
+      "Environment": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          },
+          "workspaceDir": {
+            "type": "string"
+          },
+          "state": {
+            "type": "string"
+          },
+          "totalCount": {
+            "type": "integer"
+          },
+          "runningCount": {
+            "type": "integer"
+          },
+          "externalCount": {
+            "type": "integer"
+          },
+          "workspaceCount": {
+            "type": "integer"
+          },
+          "worktree": {
+            "type": "string"
+          },
+          "repo": {
+            "type": "string"
+          },
+          "configError": {
+            "type": "string"
+          },
+          "services": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/LocalService"
+            }
+          },
+          "backgroundProcesses": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/LocalProcess"
+            }
+          }
+        },
+        "required": [
+          "id",
+          "name",
+          "workspaceDir",
+          "state",
+          "totalCount",
+          "runningCount",
+          "services"
+        ]
+      },
+      "LocalStatus": {
+        "type": "object",
+        "properties": {
+          "envs": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Environment"
+            }
+          },
+          "summary": {
+            "type": "object",
+            "properties": {
+              "envCount": {
+                "type": "integer"
+              },
+              "runningServices": {
+                "type": "integer"
+              },
+              "totalServices": {
+                "type": "integer"
+              },
+              "workspaceServices": {
+                "type": "integer"
+              },
+              "externalServices": {
+                "type": "integer"
+              },
+              "backgroundProcesses": {
+                "type": "integer"
+              }
+            },
+            "required": [
+              "envCount",
+              "runningServices",
+              "totalServices"
+            ]
+          }
+        },
+        "required": [
+          "envs",
+          "summary"
+        ]
+      },
+      "LocalResult": {
+        "type": "object",
+        "properties": {
+          "ok": {
+            "type": "boolean"
+          },
+          "warnings": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "id": {
+            "type": "string"
+          }
+        }
+      }
+    }
+  }
+}

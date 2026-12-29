@@ -70,7 +70,7 @@ button:focus-visible, input:focus-visible { outline: 2px solid var(--accent); ou
   white-space: nowrap;
 }
 .btn:not(:disabled):hover { border-color: color-mix(in srgb, var(--ink) 24%, transparent); }
-.btn.primary { background: var(--accent); border-color: var(--accent); color: #fff; }
+.btn.primary { background: var(--accent); border-color: var(--accent); color: var(--base); }
 .btn.primary:not(:disabled):hover { opacity: 0.9; }
 .btn.danger { color: var(--warn); }
 .btn.ghost { background: transparent; border-color: transparent; color: var(--muted); padding: 0 7px; height: 26px; }
